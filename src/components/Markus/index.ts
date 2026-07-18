@@ -7,5 +7,4 @@
 export { AgentWidget } from './AgentWidget'
 export { ChatMessage } from './ChatMessage'
 export { ChatInput } from './ChatInput'
-export { ToolCallDisplay } from './ToolCallDisplay'
 export { ConversationHeader } from './ConversationHeader'

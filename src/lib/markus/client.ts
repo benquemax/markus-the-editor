@@ -1,129 +1,71 @@
 /**
- * Markus Client Library
+ * Markus Agent Client
  *
- * Client for connecting to the Markus standalone server.
- * Provides a unified interface for both HTTP and WebSocket communication.
+ * Speaks to an opencode-voice server (SvelteKit app wrapping opencode,
+ * default http://localhost:4680) instead of the old embedded markus-server.
+ *
+ * The UI-facing event vocabulary (MessageEvent) is unchanged from the old
+ * protocol, so chat components don't know which backend feeds them:
+ * - opencode SSE `message.part.delta` (text)    -> 'chunk'
+ * - opencode SSE `message.part.updated` (tool)  -> 'tool_started' / 'tool_complete'
+ * - POST /message HTTP response resolving        -> 'complete'
  */
 
+import type { MarkusChatMessage, MarkusToolCallRecord } from './types'
+
 // ============================================================================
-// Types
+// opencode shapes (kept loose on purpose; opencode adds fields freely)
 // ============================================================================
 
-export interface ConversationInfo {
+export interface SessionInfo {
   id: string
-  workspaceFolders: string[]
-  workspaceId: string
-  createdAt: number
   title?: string
-  agentIds?: string[]
+  time?: { created?: number; updated?: number }
+  [k: string]: unknown
 }
 
-export interface CreateConversationOptions {
-  workspaceFolders: string[]
-  workspaceId?: string
-  /** Agent definition IDs to use for this conversation */
-  agentIds?: string[]
-}
-
-// ============================================================================
-// Provider Types
-// ============================================================================
-
-export interface Provider {
+export interface RepoInfo {
   id: string
-  name: string
-  endpoint: string
-  apiKey?: string
-  defaultModel?: string
-  createdAt: number
-  updatedAt: number
+  path: string
+  label?: string
+  [k: string]: unknown
 }
 
-export interface CreateProviderOptions {
-  name: string
-  endpoint: string
-  apiKey?: string
-  defaultModel?: string
-}
-
-export interface UpdateProviderOptions {
-  name?: string
-  endpoint?: string
-  apiKey?: string
-  defaultModel?: string
-}
-
-export interface ModelInfo {
+export interface OpencodePart {
   id: string
-  owned_by?: string
+  type: string
+  text?: string
+  messageID?: string
+  sessionID?: string
+  tool?: string
+  state?: {
+    status?: string
+    input?: Record<string, unknown>
+    output?: unknown
+    error?: string
+  }
+  [k: string]: unknown
+}
+
+export interface OpencodeMessage {
+  info: {
+    id: string
+    role: 'user' | 'assistant' | 'system'
+    sessionID: string
+    time?: { created: number; completed?: number }
+    [k: string]: unknown
+  }
+  parts: OpencodePart[]
+}
+
+interface OpencodeEvent {
+  type: string
+  properties: Record<string, unknown>
 }
 
 // ============================================================================
-// Agent Definition Types
+// UI event vocabulary (unchanged from the old markus-server protocol)
 // ============================================================================
-
-export interface AgentDefinition {
-  id: string
-  slug: string
-  name: string
-  roleDefinition: string
-  whenToUse: string
-  description: string
-  customInstructions?: string
-  /** Provider ID — if set, endpoint/apiKey are resolved from the provider */
-  providerId?: string
-  model: string
-  endpoint?: string
-  apiKey?: string
-  maxTokens: number
-  temperature: number
-  timeout?: number
-  /** Which tools this agent can use (tool names). Omit for default set. */
-  tools?: string[]
-  createdAt: number
-  updatedAt: number
-}
-
-export interface CreateAgentDefinitionOptions {
-  slug: string
-  name: string
-  roleDefinition: string
-  whenToUse: string
-  description: string
-  customInstructions?: string
-  providerId?: string
-  model: string
-  endpoint?: string
-  apiKey?: string
-  maxTokens?: number
-  temperature?: number
-  timeout?: number
-  /** Which tools this agent can use (tool names). Omit for default set. */
-  tools?: string[]
-}
-
-export interface UpdateAgentDefinitionOptions {
-  slug?: string
-  name?: string
-  roleDefinition?: string
-  whenToUse?: string
-  description?: string
-  customInstructions?: string
-  providerId?: string | null
-  model?: string
-  endpoint?: string
-  apiKey?: string
-  maxTokens?: number
-  temperature?: number
-  timeout?: number
-  /** Which tools this agent can use (tool names). Omit for default set. */
-  tools?: string[]
-}
-
-export interface MessageOptions {
-  planningMode: boolean
-  yoloMode: boolean
-}
 
 export interface ToolCallInfo {
   id: string
@@ -138,45 +80,10 @@ export interface ToolCallResult {
   error?: string
 }
 
-export interface BlockingToolUI {
-  type: 'ask_user' | 'approval' | 'consult_boss'
-  question?: string
-  options?: string[]
-  reason?: string
-  summary?: string
-  filesChanged?: string[]
-  message?: string
-  messageType?: 'info' | 'success' | 'warning' | 'error' | 'progress'
+export interface MessageOptions {
+  /** Maps to opencode's built-in 'plan' agent (read-only) vs 'build'. */
+  planningMode: boolean
 }
-
-export interface Task {
-  id: string
-  description: string
-  status: 'pending' | 'in_progress' | 'done' | 'blocked'
-  priority: number
-  blockedBy?: string
-  completedAt?: number
-}
-
-export interface MarkusSettings {
-  llm: {
-    apiEndpoint: string
-    apiKey: string
-    model: string
-    maxTokens?: number
-    temperature?: number
-  }
-  search: {
-    searxngUrl?: string
-    useDuckDuckGo: boolean
-  }
-  defaultPlanningMode: boolean
-  yoloMode: boolean
-}
-
-// ============================================================================
-// Event Types
-// ============================================================================
 
 export type ConnectionEvent =
   | { type: 'connected' }
@@ -187,580 +94,335 @@ export type MessageEvent =
   | { type: 'chunk'; content: string }
   | { type: 'tool_started'; toolCall: ToolCallInfo }
   | { type: 'tool_complete'; toolCallId: string; result: ToolCallResult }
-  | { type: 'blocking'; toolCallId: string; uiData: BlockingToolUI }
-  | { type: 'tasks_updated'; tasks: Task[] }
   | { type: 'complete'; waitingForInput: boolean }
   | { type: 'error'; message: string }
-  | { type: 'iteration_started'; iterationIndex: number }
 
 export type EventHandler<T> = (event: T) => void
 
 // ============================================================================
-// MarkusConnection Class
+// Server URL
 // ============================================================================
 
-/**
- * Represents a WebSocket connection to a specific conversation.
- */
+export function defaultServerUrl(): string {
+  // ponytail: localStorage override instead of a settings UI; run
+  // localStorage.setItem('markus.serverUrl', 'http://host:4680') in devtools
+  // if the opencode-voice server isn't on localhost:4680.
+  try {
+    const override = window.localStorage.getItem('markus.serverUrl')
+    if (override) return override.replace(/\/$/, '')
+  } catch {
+    // localStorage unavailable (SSR/tests) — use default
+  }
+  return 'http://localhost:4680'
+}
+
+// ============================================================================
+// MarkusConnection — one session's live event stream
+// ============================================================================
+
 export class MarkusConnection {
-  private ws: WebSocket | null = null
+  private es: EventSource | null = null
   private connectionHandlers = new Set<EventHandler<ConnectionEvent>>()
   private messageHandlers = new Set<EventHandler<MessageEvent>>()
-  private reconnectAttempts = 0
-  private maxReconnectAttempts = 5
-  private reconnectDelay = 1000
+  /** Message IDs seen for this session — text deltas are only forwarded for these. */
+  private sessionMessageIds = new Set<string>()
 
   constructor(
     private serverUrl: string,
-    private conversationId: string
+    private repoId: string,
+    private sessionId: string
   ) {}
 
   /**
-   * Connects to the WebSocket server.
+   * Opens the SSE event stream. EventSource auto-reconnects on drops, so
+   * unlike the old WebSocket there is no manual reconnect logic.
    */
   async connect(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const wsUrl = this.serverUrl.replace(/^http/, 'ws')
-      const url = `${wsUrl}/ws?conversationId=${this.conversationId}`
+      const es = new EventSource(`${this.serverUrl}/api/repos/${this.repoId}/events`)
+      this.es = es
+      let settled = false
 
-      this.ws = new WebSocket(url)
-
-      this.ws.onopen = () => {
-        this.reconnectAttempts = 0
+      es.onopen = () => {
         this.emitConnection({ type: 'connected' })
-        resolve()
-      }
-
-      this.ws.onerror = (event) => {
-        console.error('[MarkusConnection] WebSocket error:', event)
-        reject(new Error('WebSocket connection failed'))
-      }
-
-      this.ws.onclose = (event) => {
-        this.emitConnection({
-          type: 'disconnected',
-          reason: event.reason || `Code: ${event.code}`
-        })
-
-        // Attempt reconnection if not intentional close
-        if (event.code !== 1000 && this.reconnectAttempts < this.maxReconnectAttempts) {
-          this.reconnectAttempts++
-          console.log(`[MarkusConnection] Reconnecting... (attempt ${this.reconnectAttempts})`)
-          setTimeout(() => this.connect().catch(console.error), this.reconnectDelay)
+        if (!settled) {
+          settled = true
+          resolve()
         }
       }
 
-      this.ws.onmessage = (event) => {
+      es.onerror = () => {
+        this.emitConnection({ type: 'disconnected', reason: 'SSE connection lost' })
+        if (!settled) {
+          settled = true
+          reject(new Error('SSE connection failed'))
+        }
+      }
+
+      es.onmessage = (event) => {
         try {
-          const message = JSON.parse(event.data) as MessageEvent
-          this.emitMessage(message)
-        } catch (error) {
-          console.error('[MarkusConnection] Error parsing message:', error)
+          this.translate(JSON.parse(event.data) as OpencodeEvent)
+        } catch {
+          // Malformed SSE payload — ignore
         }
       }
     })
   }
 
-  /**
-   * Disconnects from the WebSocket server.
-   */
   disconnect(): void {
-    if (this.ws) {
-      this.ws.close(1000, 'Client disconnect')
-      this.ws = null
-    }
+    this.es?.close()
+    this.es = null
   }
 
   /**
-   * Sends a chat message to the server.
+   * Sends a chat message. Fire-and-forget like the old WS send; opencode's
+   * HTTP response resolves when the turn finishes, which is our 'complete'.
+   * Streaming text/tool events arrive via SSE meanwhile.
    */
   sendMessage(content: string, options: MessageOptions): void {
-    this.send({
-      type: 'message',
-      content,
-      planningMode: options.planningMode,
-      yoloMode: options.yoloMode
+    const url = `${this.serverUrl}/api/repos/${this.repoId}/sessions/${this.sessionId}/message`
+    void fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: content,
+        agent: options.planningMode ? 'plan' : 'build'
+      })
     })
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await res.text().catch(() => '')
+          this.emitMessage({
+            type: 'error',
+            message: `Send failed (${res.status}): ${detail.slice(0, 200)}`
+          })
+          return
+        }
+        this.emitMessage({ type: 'complete', waitingForInput: false })
+      })
+      .catch((err) => {
+        this.emitMessage({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Send failed'
+        })
+      })
   }
 
-  /**
-   * Responds to a blocking tool (ask_user, approval).
-   */
-  respondToTool(toolCallId: string, response: string | boolean): void {
-    this.send({
-      type: 'tool_response',
-      toolCallId,
-      response
-    })
-  }
-
-  /**
-   * Cancels the current request.
-   */
+  /** Aborts the in-flight turn. */
   cancel(): void {
-    this.send({ type: 'cancel' })
+    const url = `${this.serverUrl}/api/repos/${this.repoId}/sessions/${this.sessionId}/abort`
+    void fetch(url, { method: 'POST' }).catch(() => {
+      // Best-effort — the turn may already be over
+    })
   }
 
-  /**
-   * Subscribes to connection events.
-   */
   onConnection(handler: EventHandler<ConnectionEvent>): () => void {
     this.connectionHandlers.add(handler)
     return () => this.connectionHandlers.delete(handler)
   }
 
-  /**
-   * Subscribes to message events.
-   */
   onMessage(handler: EventHandler<MessageEvent>): () => void {
     this.messageHandlers.add(handler)
     return () => this.messageHandlers.delete(handler)
   }
 
-  /**
-   * Checks if the connection is open.
-   */
   isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN
+    return this.es?.readyState === EventSource.OPEN
   }
 
-  private send(data: unknown): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(data))
-    } else {
-      console.warn('[MarkusConnection] Cannot send - not connected')
+  // Translate opencode's event bus into the UI vocabulary.
+  private translate(event: OpencodeEvent): void {
+    const props = event.properties ?? {}
+
+    switch (event.type) {
+      case 'message.updated': {
+        const info = props['info'] as OpencodeMessage['info'] | undefined
+        if (info?.sessionID === this.sessionId && info.id) {
+          this.sessionMessageIds.add(info.id)
+        }
+        break
+      }
+
+      case 'message.part.updated': {
+        const part = props['part'] as OpencodePart | undefined
+        if (!part || part.sessionID !== this.sessionId) break
+        // Parts can arrive before their message.updated — track the message
+        // here too so early text deltas aren't dropped.
+        if (part.messageID) this.sessionMessageIds.add(part.messageID)
+
+        if (part.type === 'tool' && part.state) {
+          const state = part.state
+          if (state.status === 'running') {
+            this.emitMessage({
+              type: 'tool_started',
+              toolCall: { id: part.id, name: part.tool ?? 'tool', arguments: state.input ?? {} }
+            })
+          } else if (state.status === 'completed') {
+            this.emitMessage({
+              type: 'tool_complete',
+              toolCallId: part.id,
+              result: { success: true, data: state.output }
+            })
+          } else if (state.status === 'error') {
+            this.emitMessage({
+              type: 'tool_complete',
+              toolCallId: part.id,
+              result: { success: false, error: state.error }
+            })
+          }
+        }
+        break
+      }
+
+      case 'message.part.delta': {
+        if (props['field'] !== 'text') break
+        const messageID = props['messageID']
+        const delta = props['delta']
+        if (
+          typeof messageID === 'string' &&
+          typeof delta === 'string' &&
+          this.sessionMessageIds.has(messageID)
+        ) {
+          this.emitMessage({ type: 'chunk', content: delta })
+        }
+        break
+      }
+
+      case 'session.error': {
+        if (props['sessionID'] !== this.sessionId) break
+        const err = props['error']
+        const message =
+          err && typeof err === 'object' && 'data' in err
+            ? String((err as { data?: { message?: string } }).data?.message ?? 'Session error')
+            : 'Session error'
+        this.emitMessage({ type: 'error', message })
+        break
+      }
     }
   }
 
   private emitConnection(event: ConnectionEvent): void {
-    for (const handler of this.connectionHandlers) {
-      handler(event)
-    }
+    for (const handler of this.connectionHandlers) handler(event)
   }
 
   private emitMessage(event: MessageEvent): void {
-    for (const handler of this.messageHandlers) {
-      handler(event)
-    }
+    for (const handler of this.messageHandlers) handler(event)
   }
 }
 
 // ============================================================================
-// MarkusClient Class
+// MarkusClient — HTTP operations against the opencode-voice server
 // ============================================================================
 
-/**
- * Client for the Markus standalone server.
- * Provides methods for conversation management and connecting to conversations.
- */
 export class MarkusClient {
-  constructor(private serverUrl: string = 'http://localhost:3847') {
-    // Ensure URL doesn't end with /
+  constructor(private serverUrl: string = defaultServerUrl()) {
     this.serverUrl = serverUrl.replace(/\/$/, '')
   }
 
-  // ========================================================================
-  // Conversation Management
-  // ========================================================================
-
-  /**
-   * Creates a new conversation.
-   */
-  async createConversation(options: CreateConversationOptions): Promise<ConversationInfo> {
-    const response = await fetch(`${this.serverUrl}/conversations`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(options)
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to create conversation')
-    }
-
+  /** Checks if the server is reachable. */
+  async health(): Promise<Record<string, unknown>> {
+    const response = await fetch(`${this.serverUrl}/api/health`)
+    if (!response.ok) throw new Error('Server is not healthy')
     return response.json()
   }
 
   /**
-   * Gets a conversation by ID.
+   * Returns the repo id for a workspace path, registering it if the server
+   * doesn't know it yet.
    */
-  async getConversation(id: string): Promise<ConversationInfo> {
-    const response = await fetch(`${this.serverUrl}/conversations/${id}`)
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        throw new Error('Conversation not found')
-      }
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to get conversation')
-    }
-
-    return response.json()
+  async ensureRepo(path: string): Promise<string> {
+    const repos = await this.getJson<RepoInfo[]>('/api/repos')
+    const existing = repos.find((r) => r.path === path)
+    if (existing) return existing.id
+    const created = await this.postJson<RepoInfo>('/api/repos', { path })
+    return created.id
   }
 
-  /**
-   * Lists all conversations.
-   */
-  async listConversations(): Promise<ConversationInfo[]> {
-    const response = await fetch(`${this.serverUrl}/conversations`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to list conversations')
-    }
-
-    return response.json()
+  async listSessions(repoId: string): Promise<SessionInfo[]> {
+    return this.getJson<SessionInfo[]>(`/api/repos/${repoId}/sessions`)
   }
 
-  /**
-   * Deletes a conversation.
-   */
-  async deleteConversation(id: string): Promise<void> {
-    const response = await fetch(`${this.serverUrl}/conversations/${id}`, {
+  async createSession(repoId: string): Promise<SessionInfo> {
+    return this.postJson<SessionInfo>(`/api/repos/${repoId}/sessions`, {})
+  }
+
+  async getSessionWithMessages(
+    repoId: string,
+    sessionId: string
+  ): Promise<{ session: SessionInfo; messages: OpencodeMessage[] }> {
+    return this.getJson(`/api/repos/${repoId}/sessions/${sessionId}`)
+  }
+
+  async deleteSession(repoId: string, sessionId: string): Promise<void> {
+    const response = await fetch(`${this.serverUrl}/api/repos/${repoId}/sessions/${sessionId}`, {
       method: 'DELETE'
     })
-
     if (!response.ok && response.status !== 404) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to delete conversation')
+      throw new Error(await errorText(response, 'Failed to delete session'))
     }
   }
 
-  /**
-   * Cancels an active request for a conversation.
-   */
-  async cancelRequest(id: string): Promise<void> {
-    const response = await fetch(`${this.serverUrl}/conversations/${id}/cancel`, {
-      method: 'POST'
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to cancel request')
-    }
+  /** Creates a live connection for a session. Call connect() on it. */
+  connect(repoId: string, sessionId: string): MarkusConnection {
+    return new MarkusConnection(this.serverUrl, repoId, sessionId)
   }
 
-  // ========================================================================
-  // WebSocket Connections
-  // ========================================================================
-
-  /**
-   * Creates a connection to a conversation.
-   * Call connect() on the returned connection to start.
-   */
-  connect(conversationId: string): MarkusConnection {
-    return new MarkusConnection(this.serverUrl, conversationId)
+  private async getJson<T>(path: string): Promise<T> {
+    const response = await fetch(`${this.serverUrl}${path}`)
+    if (!response.ok) throw new Error(await errorText(response, `GET ${path} failed`))
+    return response.json()
   }
 
-  // ========================================================================
-  // Agent Definitions
-  // ========================================================================
-
-  /**
-   * Creates a new agent definition.
-   */
-  async createAgentDefinition(options: CreateAgentDefinitionOptions): Promise<AgentDefinition> {
-    const response = await fetch(`${this.serverUrl}/agents`, {
+  private async postJson<T>(path: string, body: unknown): Promise<T> {
+    const response = await fetch(`${this.serverUrl}${path}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(options)
+      body: JSON.stringify(body)
     })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to create agent definition')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Lists all agent definitions.
-   */
-  async listAgentDefinitions(): Promise<AgentDefinition[]> {
-    const response = await fetch(`${this.serverUrl}/agents`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to list agent definitions')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Gets a specific agent definition.
-   */
-  async getAgentDefinition(id: string): Promise<AgentDefinition> {
-    const response = await fetch(`${this.serverUrl}/agents/${id}`)
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        throw new Error('Agent definition not found')
-      }
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to get agent definition')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Updates an agent definition.
-   */
-  async updateAgentDefinition(id: string, updates: UpdateAgentDefinitionOptions): Promise<AgentDefinition> {
-    const response = await fetch(`${this.serverUrl}/agents/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates)
-    })
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        throw new Error('Agent definition not found')
-      }
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to update agent definition')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Gets available tool presets for agent configuration.
-   */
-  async getToolPresets(): Promise<{ presets: Record<string, string[]>; default: string[] }> {
-    const response = await fetch(`${this.serverUrl}/agents/tool-presets`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to get tool presets')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Deletes an agent definition.
-   */
-  async deleteAgentDefinition(id: string): Promise<void> {
-    const response = await fetch(`${this.serverUrl}/agents/${id}`, {
-      method: 'DELETE'
-    })
-
-    if (!response.ok && response.status !== 404) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to delete agent definition')
-    }
-  }
-
-  // ========================================================================
-  // Providers
-  // ========================================================================
-
-  /**
-   * Creates a new provider.
-   */
-  async createProvider(options: CreateProviderOptions): Promise<Provider> {
-    const response = await fetch(`${this.serverUrl}/providers`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(options)
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to create provider')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Lists all providers (keys masked).
-   */
-  async listProviders(): Promise<Provider[]> {
-    const response = await fetch(`${this.serverUrl}/providers`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to list providers')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Updates a provider.
-   */
-  async updateProvider(id: string, updates: UpdateProviderOptions): Promise<Provider> {
-    const response = await fetch(`${this.serverUrl}/providers/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(updates)
-    })
-
-    if (!response.ok) {
-      if (response.status === 404) {
-        throw new Error('Provider not found')
-      }
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to update provider')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Deletes a provider.
-   */
-  async deleteProvider(id: string): Promise<void> {
-    const response = await fetch(`${this.serverUrl}/providers/${id}`, {
-      method: 'DELETE'
-    })
-
-    if (!response.ok && response.status !== 404) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to delete provider')
-    }
-  }
-
-  /**
-   * Fetches available models from a provider's upstream API.
-   */
-  async listProviderModels(providerId: string): Promise<ModelInfo[]> {
-    const response = await fetch(`${this.serverUrl}/providers/${providerId}/models`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to fetch models')
-    }
-
-    return response.json()
-  }
-
-  // ========================================================================
-  // Settings
-  // ========================================================================
-
-  /**
-   * Gets current settings.
-   */
-  async getSettings(): Promise<MarkusSettings> {
-    const response = await fetch(`${this.serverUrl}/settings`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to get settings')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Updates settings.
-   */
-  async updateSettings(settings: Partial<MarkusSettings>): Promise<void> {
-    const response = await fetch(`${this.serverUrl}/settings`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(settings)
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to update settings')
-    }
-  }
-
-  /**
-   * Validates current settings.
-   */
-  async validateSettings(): Promise<{ valid: boolean; errors: string[] }> {
-    const response = await fetch(`${this.serverUrl}/settings/validate`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to validate settings')
-    }
-
-    return response.json()
-  }
-
-  // ========================================================================
-  // RAG (Retrieval-Augmented Generation)
-  // ========================================================================
-
-  /**
-   * Performs semantic search across indexed workspace files.
-   */
-  async searchRAG(
-    conversationId: string,
-    query: string,
-    limit?: number
-  ): Promise<Array<{
-    filePath: string
-    content: string
-    score: number
-    startLine: number
-    endLine: number
-  }>> {
-    const response = await fetch(`${this.serverUrl}/rag/search`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, conversationId, limit })
-    })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to search RAG')
-    }
-
-    return response.json()
-  }
-
-  /**
-   * Gets RAG indexing status for a conversation.
-   */
-  async getRAGStatus(conversationId: string): Promise<{
-    indexing: boolean
-    totalFiles: number
-    indexedFiles: number
-    totalChunks: number
-    lastUpdated: number | null
-    error?: string
-  }> {
-    const response = await fetch(`${this.serverUrl}/rag/status/${conversationId}`)
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to get RAG status')
-    }
-
-    return response.json()
-  }
-
-  // ========================================================================
-  // Health Check
-  // ========================================================================
-
-  /**
-   * Checks if the server is healthy.
-   */
-  async health(): Promise<{ status: string; version: string; uptime: number }> {
-    const response = await fetch(`${this.serverUrl}/health`)
-
-    if (!response.ok) {
-      throw new Error('Server is not healthy')
-    }
-
+    if (!response.ok) throw new Error(await errorText(response, `POST ${path} failed`))
     return response.json()
   }
 }
 
-/**
- * Creates a Markus client instance.
- */
+async function errorText(response: Response, fallback: string): Promise<string> {
+  const detail = await response.text().catch(() => '')
+  return detail ? `${fallback} (${response.status}): ${detail.slice(0, 200)}` : `${fallback} (${response.status})`
+}
+
+/** Maps opencode's message history to the renderer's chat message shape. */
+export function toMarkusMessages(messages: OpencodeMessage[]): MarkusChatMessage[] {
+  return messages
+    .map((m) => {
+      const content = m.parts
+        .filter((p) => p.type === 'text')
+        .map((p) => p.text ?? '')
+        .join('\n\n')
+        .trim()
+      const toolCalls: MarkusToolCallRecord[] = m.parts
+        .filter((p) => p.type === 'tool')
+        .map((p) => ({
+          id: p.id,
+          name: p.tool ?? 'tool',
+          arguments: p.state?.input ?? {},
+          status: p.state?.status === 'error' ? ('error' as const) : ('complete' as const),
+          result: p.state?.output,
+          error: p.state?.error,
+          startedAt: m.info.time?.created ?? 0
+        }))
+      const message: MarkusChatMessage = {
+        id: m.info.id,
+        role: m.info.role,
+        content,
+        timestamp: m.info.time?.created ?? 0,
+        status: 'complete'
+      }
+      if (toolCalls.length > 0) message.toolCalls = toolCalls
+      return message
+    })
+    .filter((m) => m.content.length > 0 || (m.toolCalls?.length ?? 0) > 0)
+}
+
+/** Creates a Markus client instance. */
 export function createMarkusClient(serverUrl?: string): MarkusClient {
   return new MarkusClient(serverUrl)
 }

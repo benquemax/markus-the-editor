@@ -8,8 +8,6 @@ import { setupGitHandlers } from './git'
 import { setupAiHandlers } from './ai'
 import { setupFileExplorerHandlers } from './fileExplorer'
 import { setupDirectoryWatcherHandlers, stopDirectoryWatcher } from './directoryWatcher'
-import { setupMarkusHandlers } from './markus/handlers'
-import { startEmbeddedServer, stopEmbeddedServer, getServerPort } from './markus/embeddedServer'
 import { setupTerminalHandlers, destroyAllTerminals } from './terminal'
 import { setupConverterHandlers } from './converter'
 import { initLogger, captureProcessErrors, setupLoggerHandlers, closeLogger } from './logger'
@@ -402,22 +400,8 @@ setupConverterHandlers({
   setCurrentFilePath: (fp: string) => { currentFilePath = fp; mainWindow?.setTitle(`Markus - ${path.basename(fp)}`) }
 })
 
-// Track workspace folders and open files for Markus
-// These are updated via IPC from the renderer when state changes
-let workspaceFolders: string[] = []
-let openFilePaths: string[] = []
-
-ipcMain.handle('markus:getServerUrl', () => `http://localhost:${getServerPort()}`)
-
-ipcMain.handle('markus:updateWorkspace', (_, folders: string[]) => {
-  workspaceFolders = folders
-  return { success: true }
-})
-
-ipcMain.handle('markus:updateOpenFiles', (_, files: string[]) => {
-  openFilePaths = files
-  return { success: true }
-})
+// Workspace folders — used for the terminal's default CWD
+const workspaceFolders: string[] = []
 
 // Set up terminal PTY handlers
 setupTerminalHandlers(
@@ -428,15 +412,6 @@ setupTerminalHandlers(
     const firstFolder = workspaceFolders[0]
     return firstFolder || app.getPath('home')
   }
-)
-
-// Set up Markus AI agent handlers
-setupMarkusHandlers(
-  ipcMain,
-  () => mainWindow,
-  () => workspaceFolders,
-  () => openFilePaths,
-  openFile
 )
 
 // Handle file dropped onto window
@@ -529,14 +504,6 @@ app.whenReady().then(async () => {
   // Initialize file logging before anything else so all output is captured
   await initLogger()
 
-  // Start embedded Markus server before creating the window
-  try {
-    await startEmbeddedServer()
-  } catch (err) {
-    console.error('[Main] Failed to start embedded Markus server:', err)
-    // Continue anyway — the UI will show a "server not connected" state
-  }
-
   // Resolve initial file from either macOS open-file event or command-line args (Linux/Windows)
   const initialFilePath = pendingFilePath || getFilePathFromArgs(process.argv)
 
@@ -564,7 +531,6 @@ app.on('window-all-closed', async () => {
   destroyAllTerminals()
   stopFileWatcher()
   stopDirectoryWatcher()
-  await stopEmbeddedServer()
   closeLogger()
   if (process.platform !== 'darwin') {
     app.quit()

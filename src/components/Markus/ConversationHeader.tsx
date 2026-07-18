@@ -3,35 +3,41 @@
  *
  * Header bar for the Markus panel showing the conversation title,
  * new chat button, history dropdown, and settings access.
+ * Session history comes from the opencode-voice server.
  */
 
 import { useState, useEffect, useCallback } from 'react'
 import { Plus, History, Settings, ChevronDown, Trash2 } from 'lucide-react'
-import type { MarkusConversation, MarkusConversationListItem } from '../../lib/markus/types'
+import type { MarkusConversation } from '../../lib/markus/types'
+import type { MarkusClient, SessionInfo } from '../../lib/markus/client'
 import { cn } from '../../lib/utils'
 
 interface ConversationHeaderProps {
   conversation: MarkusConversation | null
+  client: MarkusClient | null
+  repoId: string | null
   onNewConversation: () => void
-  onLoadConversation: (conversationId: string) => void
+  onLoadConversation: (sessionId: string) => void
   onOpenSettings: () => void
 }
 
 export function ConversationHeader({
   conversation,
+  client,
+  repoId,
   onNewConversation,
   onLoadConversation,
   onOpenSettings
 }: ConversationHeaderProps) {
   const [showHistory, setShowHistory] = useState(false)
-  const [conversations, setConversations] = useState<MarkusConversationListItem[]>([])
+  const [sessions, setSessions] = useState<SessionInfo[]>([])
 
-  // Load conversation history when dropdown opens
+  // Load session history when dropdown opens
   useEffect(() => {
-    if (showHistory) {
-      window.electron.markus.listConversations().then(setConversations)
+    if (showHistory && client && repoId) {
+      client.listSessions(repoId).then(setSessions).catch(() => setSessions([]))
     }
-  }, [showHistory])
+  }, [showHistory, client, repoId])
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -42,8 +48,9 @@ export function ConversationHeader({
     return () => document.removeEventListener('click', handleClickOutside)
   }, [showHistory])
 
-  const handleDelete = useCallback(async (e: React.MouseEvent, conversationId: string) => {
+  const handleDelete = useCallback(async (e: React.MouseEvent, sessionId: string) => {
     e.stopPropagation()
+    if (!client || !repoId) return
 
     const confirmed = await window.electron.dialog.showMessage({
       type: 'question',
@@ -53,15 +60,15 @@ export function ConversationHeader({
     })
 
     if (confirmed.response === 0) {
-      await window.electron.markus.deleteConversation(conversationId)
-      setConversations(prev => prev.filter(c => c.id !== conversationId))
+      await client.deleteSession(repoId, sessionId)
+      setSessions(prev => prev.filter(s => s.id !== sessionId))
 
       // If we deleted the current conversation, create a new one
-      if (conversation?.id === conversationId) {
+      if (conversation?.id === sessionId) {
         onNewConversation()
       }
     }
-  }, [conversation?.id, onNewConversation])
+  }, [client, repoId, conversation?.id, onNewConversation])
 
   const formatDate = (timestamp: number) => {
     const date = new Date(timestamp)
@@ -119,31 +126,31 @@ export function ConversationHeader({
             </div>
 
             <div className="max-h-[300px] overflow-auto thin-scrollbar">
-              {conversations.length === 0 ? (
+              {sessions.length === 0 ? (
                 <div className="p-4 text-sm text-muted-foreground text-center">
                   No conversations yet
                 </div>
               ) : (
-                conversations.map((conv) => (
+                sessions.map((session) => (
                   <div
-                    key={conv.id}
+                    key={session.id}
                     className={cn(
                       'group flex items-center justify-between px-3 py-2 cursor-pointer hover:bg-accent',
-                      conv.id === conversation?.id && 'bg-accent'
+                      session.id === conversation?.id && 'bg-accent'
                     )}
                     onClick={() => {
-                      onLoadConversation(conv.id)
+                      onLoadConversation(session.id)
                       setShowHistory(false)
                     }}
                   >
                     <div className="flex-1 min-w-0">
-                      <div className="text-sm truncate">{conv.title}</div>
+                      <div className="text-sm truncate">{session.title || 'Untitled'}</div>
                       <div className="text-xs text-muted-foreground">
-                        {formatDate(conv.updatedAt)} &middot; {conv.messageCount} messages
+                        {formatDate(session.time?.updated ?? session.time?.created ?? 0)}
                       </div>
                     </div>
                     <button
-                      onClick={(e) => handleDelete(e, conv.id)}
+                      onClick={(e) => handleDelete(e, session.id)}
                       className="opacity-0 group-hover:opacity-100 p-1 hover:bg-destructive/10 rounded transition-opacity"
                     >
                       <Trash2 className="w-3.5 h-3.5 text-destructive" />
@@ -178,7 +185,7 @@ export function ConversationHeader({
         <button
           onClick={onOpenSettings}
           className="p-1 hover:bg-accent rounded"
-          title="Open settings"
+          title="Open opencode-voice settings"
         >
           <Settings className="w-3.5 h-3.5 text-muted-foreground hover:text-foreground" />
         </button>

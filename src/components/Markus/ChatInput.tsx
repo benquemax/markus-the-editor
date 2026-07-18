@@ -1,12 +1,12 @@
 /**
  * ChatInput Component
  *
- * Text input for sending messages to Markus, with controls for
- * planning mode and YOLO mode toggles.
+ * Text input for sending messages to Markus, with a planning mode toggle
+ * (opencode's read-only 'plan' agent vs the default 'build' agent).
  */
 
 import { useState, useCallback, KeyboardEvent } from 'react'
-import { Send, Square, Zap, ClipboardList } from 'lucide-react'
+import { Send, Square, ClipboardList } from 'lucide-react'
 import { cn } from '../../lib/utils'
 
 interface ChatInputProps {
@@ -14,9 +14,7 @@ interface ChatInputProps {
   onCancel: () => void
   isLoading: boolean
   planningMode: boolean
-  yoloMode: boolean
   onPlanningModeChange: (enabled: boolean) => void
-  onYoloModeChange: (enabled: boolean) => void
 }
 
 export function ChatInput({
@@ -24,9 +22,7 @@ export function ChatInput({
   onCancel,
   isLoading,
   planningMode,
-  yoloMode,
-  onPlanningModeChange,
-  onYoloModeChange
+  onPlanningModeChange
 }: ChatInputProps) {
   const [message, setMessage] = useState('')
 
@@ -56,24 +52,10 @@ export function ChatInput({
               ? 'bg-amber-500/20 text-amber-600 dark:text-amber-400'
               : 'text-muted-foreground hover:bg-muted'
           )}
-          title="Planning mode: Markus will ask for approval before executing tools"
+          title="Planning mode: read-only plan agent — no file edits"
         >
           <ClipboardList className="w-3 h-3" />
           Plan
-        </button>
-
-        <button
-          onClick={() => onYoloModeChange(!yoloMode)}
-          className={cn(
-            'flex items-center gap-1 px-2 py-1 rounded transition-colors',
-            yoloMode
-              ? 'bg-red-500/20 text-red-600 dark:text-red-400'
-              : 'text-muted-foreground hover:bg-muted'
-          )}
-          title="YOLO mode: Execute all tools without approval (use with caution!)"
-        >
-          <Zap className="w-3 h-3" />
-          YOLO
         </button>
       </div>
 
