@@ -6,19 +6,14 @@ whether it's still worth doing. Remove items when done or obsolete.
 
 ## Open
 
-- **Replace all three agent stacks with opencode-voice-app.**
-  - *What:* delete `electron/markus/` agent code (legacy `multiAgent.ts` +
-    `agents/*`, `thoughtLoop/`, and `agency/`, ~15k lines) and make Markus a
-    client of the opencode-voice-app server (`~/Git/opencode-voice-app`,
-    prod port 4680), which already wraps opencode, sessions, repos, MCP
-    management, and STT/TTS. Markus's renderer already speaks HTTP+WS to a
-    local server, so this is a backend swap, not a rearchitecture.
-  - *Why:* three coexisting agent generations are the biggest maintenance
-    burden in the repo; opencode-voice is the maintained implementation and
-    one shared backend gives desktop and phone the same session list.
-  - *First bite:* wire the chat UI to opencode-voice's session API and
-    delete `multiAgent.ts` first — oldest stack, nothing depends on it.
-  - *Where surfaced:* July 2026 refresh planning with Claude.
+- **Runtime-verify the opencode-voice swap end-to-end.**
+  - *What:* the agent swap (commit `c928fd5`) passes typecheck/tests/lint
+    but hasn't been driven against a live server yet. Start opencode-voice
+    with `ALLOWED_ORIGINS=http://localhost:5183,null`, run `npm run
+    dev:full`, send a chat message, watch streaming/tools/cancel/history.
+    The SSE event mapping mirrors opencode-voice's own consumer
+    (`src/lib/client/messages.ts`), but the first real chat is the proof.
+  - *Where surfaced:* July 2026 agent swap with Claude.
 
 - **Mobile via opencode-voice PWA first; Capacitor only if a native-only
   need appears.**
@@ -43,14 +38,12 @@ whether it's still worth doing. Remove items when done or obsolete.
     missed security patches. The single most important refresh item.
   - *Where surfaced:* July 2026 code review.
 
-- **Add a per-launch bearer token to the embedded server.**
-  - *What:* generate a token in the main process, require it on the
-    Express+WS API, hand it to the renderer via `markus:getServerUrl`.
-  - *Why:* the localhost server (`server.ts:55-80`) has permissive CORS and
-    no auth, and its API drives file-editing agent tools — any local
-    process can use it. Still applies (as CORS/auth) after the
-    opencode-voice swap.
-  - *Where surfaced:* July 2026 code review.
+- **Auth for the opencode-voice server (moved concern).**
+  - *What:* the embedded server is gone (agent swap), but its replacement —
+    the opencode-voice server — is LAN-open with no auth, and its API
+    drives file-editing agent tools. A bearer token or similar belongs in
+    opencode-voice-app, not here; tracked in that repo's todo.
+  - *Where surfaced:* July 2026 code review; rescoped after the agent swap.
 
 - **Fix vcat PDF rendering in packaged builds.**
   - *What:* delete `findNodeBinary()` in
@@ -63,16 +56,3 @@ whether it's still worth doing. Remove items when done or obsolete.
     fails when packaged even though dev works.
   - *Where surfaced:* July 2026 code review.
 
-- **Delete `@xterm/addon-webgl` from package.json.**
-  - *What:* remove the dependency.
-  - *Why:* deliberately never loaded (transparency conflict, comment at
-    `TerminalInstance.tsx:73-76`) — dead weight.
-  - *Where surfaced:* July 2026 code review.
-
-- **Delete the legacy `markus:*` IPC conversation path.**
-  - *What:* remove `electron/markus/handlers.ts` and `transport/ipc.ts`;
-    the renderer only uses them for conversation list/delete
-    (`ConversationHeader.tsx:32,56`) — move those two calls to HTTP.
-  - *Why:* one transport (HTTP+WS) instead of two; mostly subsumed by the
-    opencode-voice swap but worth doing even before it.
-  - *Where surfaced:* July 2026 code review.
