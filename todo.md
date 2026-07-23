@@ -6,6 +6,17 @@ whether it's still worth doing. Remove items when done or obsolete.
 
 ## Open
 
+- **Fix "Server Not Connected": CSP still allowlists the old server ports.**
+  - *What:* `index.html:6` has `connect-src 'self' http://localhost:3847
+    ws://localhost:3847 http://localhost:3848 ws://localhost:3848` — the old
+    embedded markus-server ports. The renderer's fetch/SSE to the
+    opencode-voice server on 4680 is blocked by the browser itself. Fix is
+    one line: replace the 3847/3848 entries with `http://localhost:4680`
+    (SSE is plain http, no ws needed). Server side is confirmed fine: curl
+    to /api/repos returns `[]` and the CORS hook was verified live.
+  - *Where surfaced:* July 2026 first runtime test — diagnosed, parked on
+    user request (one-line fix + re-test next session).
+
 - **Runtime-verify the opencode-voice swap end-to-end.**
   - *What:* the agent swap (commit `c928fd5`) passes typecheck/tests/lint
     but hasn't been driven against a live server yet. Start opencode-voice
