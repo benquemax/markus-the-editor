@@ -15,6 +15,23 @@ whether it's still worth doing. Remove items when done or obsolete.
     (`src/lib/client/messages.ts`), but the first real chat is the proof.
   - *Where surfaced:* July 2026 agent swap with Claude.
 
+- **Embed opencode-voice into Markus so no separate server is needed.**
+  - *What:* make opencode-voice an integral part of Markus (vendored via a
+    branch/subtree or spawned from a bundled build) so launching Markus is
+    enough — Electron main starts the adapter-node server + opencode as
+    managed child processes and stops them on quit, like the old embedded
+    markus-server did but wrapping the maintained opencode-voice instead.
+    Keep binding on 0.0.0.0 so the phone PWA still works against the same
+    instance Markus started.
+  - *Why:* today the swap (commit `c928fd5`) requires manually running the
+    opencode-voice server before Markus is usable — fine for development,
+    wrong for an installed app.
+  - *Watch out:* packaging (Node server inside electron-builder), port
+    conflicts with an already-running instance (probe /api/repos and reuse
+    it, like embeddedServer.ts used to), and the auth/CORS defaults from
+    the opencode-voice todo.
+  - *Where surfaced:* July 2026, first dev:full runtime test with Claude.
+
 - **Mobile via opencode-voice PWA first; Capacitor only if a native-only
   need appears.**
   - *What:* the phone story is opencode-voice-app, which is already a PWA
