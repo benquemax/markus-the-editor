@@ -319,11 +319,14 @@ export class MarkusClient {
     this.serverUrl = serverUrl.replace(/\/$/, '')
   }
 
-  /** Checks if the server is reachable. */
-  async health(): Promise<Record<string, unknown>> {
-    const response = await fetch(`${this.serverUrl}/api/health`)
+  /**
+   * Checks if the server is reachable. Probes /api/repos, not /api/health —
+   * the latter is a diagnostics endpoint that pings the STT/TTS/LLM
+   * upstreams with 5s timeouts, far too slow for a readiness check.
+   */
+  async health(): Promise<void> {
+    const response = await fetch(`${this.serverUrl}/api/repos`)
     if (!response.ok) throw new Error('Server is not healthy')
-    return response.json()
   }
 
   /**
