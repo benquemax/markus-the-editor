@@ -1,18 +1,21 @@
 /**
  * CommentMargin Component
  *
- * Right-side margin panel that displays comment threads aligned with their
- * highlighted text in the editor. Positioned absolutely inside the editor
- * container and uses EditorView.coordsAtPos() for vertical alignment.
+ * Displays all comment threads for the active Markdown document inside the
+ * unified resizable Canvas sidepanel. Threads are ordered by their position
+ * in the document, display a snippet of their highlighted passage, and scroll
+ * the document to the highlighted passage when selected.
  */
 
-import { useEffect, useState, useCallback, useRef } from 'react'
+import { useMemo, useCallback } from 'react'
 import { EditorView } from 'prosemirror-view'
+import { TextSelection } from 'prosemirror-state'
+import { MessageSquare } from 'lucide-react'
 import { schema } from '../../editor/schema'
 import { CommentThread } from '../../lib/comments'
 import { CommentThreadView } from './CommentThread'
 import { CommentPluginState, commentPluginKey, CommentPluginMeta, removeCommentMark } from '../../editor/plugins/commentPlugin'
-import { sendCommentToAgent } from '../../lib/commentAgentBridge'
+import { sendCommentToCollaborator } from '../../lib/collaboratorBridge'
 
 interface CommentMarginProps {
   view: EditorView | null
@@ -21,144 +24,141 @@ interface CommentMarginProps {
   filePath?: string | null
 }
 
-interface PositionedThread {
+interface OrderedThread {
   thread: CommentThread
-  top: number
+  pos: number
+  highlightedText: string
 }
 
 export function CommentMargin({ view, commentState, author, filePath }: CommentMarginProps) {
-  const [positionedThreads, setPositionedThreads] = useState<PositionedThread[]>([])
-  const marginRef = useRef<HTMLDivElement>(null)
+  // Collect threads ordered by their position in the ProseMirror document
+  const orderedThreads = useMemo<OrderedThread[]>(() => {
+    if (!view || commentState.threads.size === 0) return []
 
-  const calculatePositions = useCallback(() => {
-    if (!view) return
-
-    const positioned: PositionedThread[] = []
-    const editorRect = view.dom.getBoundingClientRect()
-    const { doc } = view.state
-
-    // Walk the document finding comment marks and their positions
-    doc.descendants((node, pos) => {
-      if (!node.isText) return
-      const mark = node.marks.find(m => m.type === schema.marks.comment)
-      if (!mark) return
-
-      const commentId = mark.attrs.commentId
-      const thread = commentState.threads.get(commentId)
-      if (!thread) return
-
-      // Avoid duplicates (same thread can span multiple text nodes)
-      if (positioned.find(p => p.thread.id === commentId)) return
-
-      try {
-        const coords = view.coordsAtPos(pos)
-        // Position relative to the editor container
-        const top = coords.top - editorRect.top
-        positioned.push({ thread, top })
-      } catch {
-        // Position might be invalid during updates
+    const byId = new Map<string, { pos: number; text: string }>()
+    view.state.doc.descendants((node, pos) => {
+      if (!node.isText || !node.text) return
+      for (const mark of node.marks) {
+        if (mark.type !== schema.marks.comment) continue
+        const commentId = mark.attrs.commentId as string
+        if (!commentState.threads.has(commentId)) continue
+        const existing = byId.get(commentId)
+        if (existing) {
+          existing.text += node.text
+        } else {
+          byId.set(commentId, { pos, text: node.text })
+        }
       }
     })
 
-    // Sort by vertical position
-    positioned.sort((a, b) => a.top - b.top)
-
-    // Prevent overlapping: ensure minimum spacing between threads
-    const minSpacing = 80
-    for (let i = 1; i < positioned.length; i++) {
-      if (positioned[i].top < positioned[i - 1].top + minSpacing) {
-        positioned[i].top = positioned[i - 1].top + minSpacing
+    const results: OrderedThread[] = []
+    for (const [id, info] of byId.entries()) {
+      const thread = commentState.threads.get(id)
+      if (thread) {
+        results.push({ thread, pos: info.pos, highlightedText: info.text })
       }
     }
 
-    setPositionedThreads(positioned)
+    results.sort((a, b) => a.pos - b.pos)
+    return results
   }, [view, commentState.threads])
 
-  // Recalculate on state changes
-  useEffect(() => {
-    calculatePositions()
-  }, [calculatePositions])
-
-  // Recalculate on scroll
-  useEffect(() => {
-    if (!view) return
-    const editorDom = view.dom.closest('.overflow-auto')
-    if (!editorDom) return
-
-    const handleScroll = () => calculatePositions()
-    editorDom.addEventListener('scroll', handleScroll)
-    return () => editorDom.removeEventListener('scroll', handleScroll)
-  }, [view, calculatePositions])
-
-  const handleActivate = useCallback((commentId: string) => {
+  const handleActivate = useCallback((commentId: string, pos: number) => {
     if (!view) return
     const currentId = commentState.activeCommentId
     const newId = currentId === commentId ? null : commentId
-    view.dispatch(
-      view.state.tr.setMeta(commentPluginKey, {
-        activeCommentId: newId
-      } satisfies CommentPluginMeta)
-    )
+
+    let tr = view.state.tr.setMeta(commentPluginKey, {
+      activeCommentId: newId
+    } satisfies CommentPluginMeta)
+
+    // Scroll the referenced text into view when opening a thread card
+    if (newId !== null) {
+      try {
+        const clamped = Math.max(0, Math.min(pos, view.state.doc.content.size))
+        tr = tr.setSelection(TextSelection.near(view.state.doc.resolve(clamped))).scrollIntoView()
+      } catch {
+        // Ignore if pos cannot be resolved cleanly
+      }
+    }
+
+    view.dispatch(tr)
   }, [view, commentState.activeCommentId])
 
-  const handleAddReply = useCallback((commentId: string, text: string) => {
+  const extractHighlightedText = useCallback((commentId: string): string => {
+    const found = orderedThreads.find(item => item.thread.id === commentId)
+    return found?.highlightedText ?? ''
+  }, [orderedThreads])
+
+  const handleAddReply = useCallback((commentId: string, text: string, options?: { sendToAgent?: boolean }) => {
     if (!view) return
+    const existingThread = commentState.threads.get(commentId)
     view.dispatch(
       view.state.tr.setMeta(commentPluginKey, {
         addEntry: { commentId, author, text }
       } satisfies CommentPluginMeta)
     )
 
-    // If @markus is mentioned, send the highlighted text and comment to agent
-    if (text.toLowerCase().includes('@markus')) {
-      // Find the highlighted text for this comment
-      let highlightedText = ''
-      view.state.doc.descendants((node) => {
-        if (!node.isText) return
-        const mark = node.marks.find(m =>
-          m.type === schema.marks.comment && m.attrs.commentId === commentId
-        )
-        if (mark && node.text) {
-          highlightedText += node.text
-        }
-      })
-
-      sendCommentToAgent({
+    const mentionedAgent = /@(agent|dsh)\b/i.test(text)
+    if (options?.sendToAgent || mentionedAgent) {
+      const highlightedText = extractHighlightedText(commentId)
+      sendCommentToCollaborator({
+        commentId,
         highlightedText,
         commentText: text,
         author,
-        filePath
+        filePath,
+        threadHistory: [...(existingThread?.entries ?? []), { author, text }]
       })
     }
-  }, [view, author, filePath])
+  }, [view, author, filePath, commentState.threads, extractHighlightedText])
+
+  const handleSendThreadToAgent = useCallback((thread: CommentThread) => {
+    if (thread.entries.length === 0) return
+    const highlightedText = extractHighlightedText(thread.id)
+    const latest = thread.entries[thread.entries.length - 1]
+    sendCommentToCollaborator({
+      commentId: thread.id,
+      highlightedText,
+      commentText: latest.text,
+      author: latest.author,
+      filePath,
+      threadHistory: thread.entries
+    })
+  }, [extractHighlightedText, filePath])
 
   const handleResolve = useCallback((commentId: string) => {
     if (!view) return
     removeCommentMark(view, commentId)
   }, [view])
 
-  if (!commentState.showComments || positionedThreads.length === 0) {
-    return null
+  if (orderedThreads.length === 0) {
+    return (
+      <div className="h-full flex flex-col items-center justify-center text-center px-5 py-8 text-muted-foreground">
+        <div className="w-9 h-9 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center mb-3">
+          <MessageSquare className="w-4 h-4" />
+        </div>
+        <p className="text-xs font-medium text-foreground">No comments yet</p>
+        <p className="text-xs mt-1 leading-relaxed max-w-[210px]">
+          Select text in the document and right-click or press <kbd className="font-mono text-[10px] px-1 py-0.5 rounded bg-muted border border-border">Ctrl+Alt+M</kbd> to start a thread.
+        </p>
+      </div>
+    )
   }
 
   return (
-    <div
-      ref={marginRef}
-      className="absolute right-0 top-0 w-[280px] h-full overflow-y-auto thin-scrollbar px-2 py-2 space-y-2"
-    >
-      {positionedThreads.map(({ thread, top }) => (
-        <div
+    <div className="h-full overflow-y-auto thin-scrollbar p-3 space-y-2.5">
+      {orderedThreads.map(({ thread, pos, highlightedText }) => (
+        <CommentThreadView
           key={thread.id}
-          style={{ position: 'absolute', top, right: 8, left: 8 }}
-        >
-          <CommentThreadView
-            thread={thread}
-            isActive={commentState.activeCommentId === thread.id}
-            onClick={() => handleActivate(thread.id)}
-            onAddReply={(text) => handleAddReply(thread.id, text)}
-            onResolve={() => handleResolve(thread.id)}
-          />
-        </div>
+          thread={thread}
+          highlightedText={highlightedText}
+          isActive={commentState.activeCommentId === thread.id}
+          onClick={() => handleActivate(thread.id, pos)}
+          onAddReply={(text, opts) => handleAddReply(thread.id, text, opts)}
+          onSendThreadToAgent={() => handleSendThreadToAgent(thread)}
+          onResolve={() => handleResolve(thread.id)}
+        />
       ))}
     </div>
   )

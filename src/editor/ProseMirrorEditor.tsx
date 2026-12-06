@@ -7,13 +7,13 @@
  */
 
 import { useEffect, useRef, useCallback, useState, forwardRef, useImperativeHandle } from 'react'
-import { EditorState, Transaction } from 'prosemirror-state'
+import { EditorState, TextSelection, Transaction } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { history } from 'prosemirror-history'
 import { dropCursor } from 'prosemirror-dropcursor'
 import { gapCursor } from 'prosemirror-gapcursor'
 import { schema } from './schema'
-import { markdownParser, markdownSerializer } from './markdown'
+import { markdownParser, serializeMarkdownWithComments } from './markdown'
 import { buildInputRules } from './plugins/inputRules'
 import { buildKeymap } from './plugins/keymap'
 import { createSlashMenuPlugin, SlashMenuState, slashMenuPluginKey } from './plugins/slashMenu'
@@ -28,18 +28,33 @@ import { Lightbox } from '../components/Lightbox/Lightbox'
 import { createMermaidNodeView, MermaidNodeView } from './nodeviews/MermaidNodeView'
 import { reinitializeMermaidForTheme } from './nodeviews/mermaidRenderer'
 import { createImageBlockNodeView } from './nodeviews/ImageBlockView'
-import { extractComments, injectComments, CommentThread, CommentInjection } from '../lib/comments'
+import { extractComments, CommentThread } from '../lib/comments'
 import { extractImageBlocks, findImageByPlaceholder, ParsedImageBlock } from '../lib/imageBlock'
 import { extractFrontmatter, injectFrontmatter, FrontmatterData, FrontmatterField } from '../lib/frontmatter'
 import { MetadataPanel } from '../components/MetadataPanel/MetadataPanel'
+import { EditorToolbar } from '../components/EditorToolbar'
+import { CanvasSplitLayout } from '../components/CanvasSplitLayout'
+import { CanvasPanelMode, toggleCanvasPanelMode } from '../lib/canvasPanel'
+import { CodeEditor } from '../components/FileViewer/CodeEditor'
 import { createProgressPlugin, progressPluginKey, ProgressPluginMeta } from './plugins/progress/progressPlugin'
+import { sendSelectionToCollaborator } from '../lib/collaboratorBridge'
+import { cn } from '../lib/utils'
+import { Code2, MessageSquare } from 'lucide-react'
+
+export interface OpenDocumentComment {
+  id: string
+  highlightedText: string
+  entries: Array<{ author: string; text: string }>
+}
 
 export interface ProseMirrorEditorHandle {
   getContent: () => string
-  setContent: (content: string) => void
+  setContent: (content: string, options?: { preserveScroll?: boolean }) => void
   addComment: () => void
   toggleComments: () => void
+  toggleSource: () => void
   toggleMetadata: () => void
+  getOpenComments: () => OpenDocumentComment[]
 }
 
 interface ProseMirrorEditorProps {
@@ -51,6 +66,9 @@ interface ProseMirrorEditorProps {
   commentAuthor?: string
   /** When true, activates Show Edits mode (block-level git diff view) */
   showEdits?: boolean
+  /** Persisted width percentage of the right-side Canvas sidepanel */
+  canvasPanelPercent?: number
+  onCanvasPanelPercentChange?: (percent: number) => void
 }
 
 /**
@@ -95,21 +113,38 @@ function replaceImagePlaceholders(
 
 /**
  * Parses markdown with comment markers and image blocks, returning a
- * ProseMirror doc with comment marks applied, image_block nodes inserted,
- * and the extracted thread data.
+ * ProseMirror doc with comment marks applied at exact boundaries (using
+ * Private-Use-Area sentinels so Markdown syntax like headings, lists, and
+ * links never shifts comment ranges), image_block nodes inserted, and the
+ * extracted thread data.
  */
 function parseWithComments(content: string) {
   // Step 0: Strip frontmatter before any markdown parsing so `---`
   // delimiters don't get interpreted as horizontal rules
   const { cleaned: fmCleaned, frontmatter } = extractFrontmatter(content)
 
-  // Step 1: Extract comments from markdown
+  // Step 1: Extract comments from markdown and wrap each range with PUA sentinels
   const { cleaned: commentCleaned, comments } = extractComments(fmCleaned)
+  let sentinelized = commentCleaned
+  if (comments.length > 0) {
+    let built = ''
+    let cursor = 0
+    for (let i = 0; i < comments.length; i++) {
+      const c = comments[i]
+      built += commentCleaned.slice(cursor, c.startOffset)
+      built += `\uE000MC${i}S\uE001`
+      built += commentCleaned.slice(c.startOffset, c.endOffset)
+      built += `\uE000MC${i}E\uE001`
+      cursor = c.endOffset
+    }
+    built += commentCleaned.slice(cursor)
+    sentinelized = built
+  }
 
   // Step 2: Extract <img> block tags before markdown-it parsing
-  const { cleaned: imgCleaned, images } = extractImageBlocks(commentCleaned)
+  const { cleaned: imgCleaned, images } = extractImageBlocks(sentinelized)
 
-  // Step 3: Parse the double-cleaned markdown
+  // Step 3: Parse the markdown (PUA sentinels survive inside text nodes)
   let doc = markdownParser.parse(imgCleaned)
 
   // Step 4: Replace image placeholders with image_block nodes
@@ -119,123 +154,86 @@ function parseWithComments(content: string) {
     return { doc, threads: new Map<string, CommentThread>(), frontmatter }
   }
 
-  // Build a mapping from text offset to ProseMirror position.
-  // Walk the doc's text nodes and track cumulative text offset.
-  const posMap: { textOffset: number; pmPos: number }[] = []
-  let textOffset = 0
-  doc.descendants((node, pos) => {
-    if (node.isText && node.text) {
-      posMap.push({ textOffset, pmPos: pos })
-      textOffset += node.text.length
-    }
-  })
-
-  // Helper: convert a text offset to a ProseMirror position
-  function textOffsetToPos(offset: number): number | null {
-    for (let i = posMap.length - 1; i >= 0; i--) {
-      if (posMap[i].textOffset <= offset) {
-        return posMap[i].pmPos + (offset - posMap[i].textOffset)
-      }
-    }
-    return null
-  }
-
-  // Apply comment marks to the doc
+  // Step 5: Locate each sentinel pair in the ProseMirror doc, remove the
+  // sentinels, and apply the comment mark to the exact enclosed range
   const threads = new Map<string, CommentThread>()
-  let tr = EditorState.create({ doc, schema }).tr
+  let state = EditorState.create({ doc, schema })
 
-  for (const comment of comments) {
-    const from = textOffsetToPos(comment.startOffset)
-    const to = textOffsetToPos(comment.endOffset)
-    if (from === null || to === null) continue
-
-    threads.set(comment.thread.id, comment.thread)
-    const mark = schema.marks.comment.create({ commentId: comment.thread.id })
-    tr = tr.addMark(from, to, mark)
+  const findTokenRange = (currentDoc: typeof doc, token: string): { from: number; to: number } | null => {
+    let found: { from: number; to: number } | null = null
+    currentDoc.descendants((node, pos) => {
+      if (found || !node.isText || !node.text) return
+      const idx = node.text.indexOf(token)
+      if (idx !== -1) {
+        found = { from: pos + idx, to: pos + idx + token.length }
+      }
+    })
+    return found
   }
 
-  return { doc: tr.doc, threads, frontmatter }
+  for (let i = 0; i < comments.length; i++) {
+    const comment = comments[i]
+    const startToken = `\uE000MC${i}S\uE001`
+    const endToken = `\uE000MC${i}E\uE001`
+
+    const startRange = findTokenRange(state.doc, startToken)
+    const endRange = findTokenRange(state.doc, endToken)
+    if (!startRange || !endRange) continue
+
+    let tr = state.tr
+    // Delete end sentinel first so start sentinel positions stay valid
+    tr = tr.delete(endRange.from, endRange.to)
+    tr = tr.delete(startRange.from, startRange.to)
+
+    const markFrom = startRange.from
+    const markTo = endRange.from - (startRange.to - startRange.from)
+    if (markTo > markFrom) {
+      threads.set(comment.thread.id, comment.thread)
+      const mark = schema.marks.comment.create({ commentId: comment.thread.id })
+      tr = tr.addMark(markFrom, markTo, mark)
+    }
+    state = state.apply(tr)
+  }
+
+  return { doc: state.doc, threads, frontmatter }
 }
 
 /**
- * Serializes a ProseMirror doc to markdown, injecting comment markers
- * back for any comment marks found in the document.
+ * Serializes a ProseMirror doc to markdown, emitting inline comment markers
+ * directly from comment marks and prepending frontmatter if present.
  */
 function serializeWithComments(
   view: EditorView,
   threads: Map<string, CommentThread>,
   frontmatter: FrontmatterData | null = null
 ): string {
-  const { doc } = view.state
-  const markdown = markdownSerializer.serialize(doc)
-
-  // Collect comment mark positions mapped to text offsets in the serialized markdown.
-  // We build the same text-offset mapping as in parsing, then find comment marks.
-  const injections: CommentInjection[] = []
-  const seen = new Set<string>()
-
-  // Build text-offset map for the doc
-  let textOffset = 0
-  const posToOffset = new Map<number, number>()
-  doc.descendants((node, pos) => {
-    if (node.isText && node.text) {
-      for (let i = 0; i < node.text.length; i++) {
-        posToOffset.set(pos + i, textOffset + i)
-      }
-      textOffset += node.text.length
-    }
-  })
-
-  // Find all comment marks
-  doc.descendants((node, pos) => {
-    if (!node.isText) return
-    const mark = node.marks.find(m => m.type === schema.marks.comment)
-    if (!mark) return
-
-    const commentId = mark.attrs.commentId as string
-    if (seen.has(commentId)) return
-    seen.add(commentId)
-
-    const thread = threads.get(commentId)
-    if (!thread || thread.entries.length === 0) return
-
-    // Find the full range of this comment mark
-    const markStart = pos
-    let markEnd = pos + node.nodeSize
-
-    // Extend to cover all adjacent text nodes with the same comment mark
-    doc.nodesBetween(pos, doc.content.size, (n, p) => {
-      if (!n.isText) return
-      if (n.marks.find(m => m.type === schema.marks.comment && m.attrs.commentId === commentId)) {
-        markEnd = Math.max(markEnd, p + n.nodeSize)
-      }
-    })
-
-    const startOff = posToOffset.get(markStart)
-    const endOff = posToOffset.get(markEnd - 1)
-    if (startOff === undefined || endOff === undefined) return
-
-    injections.push({
-      thread,
-      startOffset: startOff,
-      endOffset: endOff + 1
-    })
-  })
-
-  const withComments = injectComments(markdown, injections)
-
-  // Final step: prepend frontmatter if present
+  const withComments = serializeMarkdownWithComments(view.state.doc, threads)
   return injectFrontmatter(withComments, frontmatter)
 }
 
 export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirrorEditorProps>(
-  ({ initialContent = '', filePath, onChange, onSave, commentAuthor = 'Anonymous', showEdits }, ref) => {
+  (
+    {
+      initialContent = '',
+      filePath,
+      onChange,
+      onSave,
+      commentAuthor = 'Anonymous',
+      showEdits,
+      canvasPanelPercent = 45,
+      onCanvasPanelPercentChange
+    },
+    ref
+  ) => {
     const editorRef = useRef<HTMLDivElement>(null)
+    const scrollContainerRef = useRef<HTMLDivElement>(null)
     const viewRef = useRef<EditorView | null>(null)
-    // Use ref to always have access to the latest onSave callback
-    // This avoids stale closure issues where filePath might be null
+    // Use refs to always have access to the latest onSave and onChange callbacks
+    // inside ProseMirror's mount-once dispatchTransaction (avoids stale tabId closures)
     const onSaveRef = useRef(onSave)
     onSaveRef.current = onSave
+    const onChangeRef = useRef(onChange)
+    onChangeRef.current = onChange
 
     // Ref to always have latest comment threads for serialization
     const commentThreadsRef = useRef<Map<string, CommentThread>>(new Map())
@@ -264,6 +262,18 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       contextMenu: null
     })
 
+    // Unified right-side Canvas sidepanel mode: 'source' | 'comments' | null
+    const [sidePanelMode, setSidePanelMode] = useState<CanvasPanelMode>(null)
+    const [localPanelPercent, setLocalPanelPercent] = useState(canvasPanelPercent)
+    const effectivePanelPercent = onCanvasPanelPercentChange ? canvasPanelPercent : localPanelPercent
+    const handlePanelPercentChange = onCanvasPanelPercentChange ?? setLocalPanelPercent
+
+    // Raw Markdown mirror for the Source Canvas sidepanel
+    const [sourceMarkdown, setSourceMarkdown] = useState(initialContent)
+    const sourceMarkdownRef = useRef(initialContent)
+    const sourceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+    const prevActiveCommentIdRef = useRef<string | null>(null)
+
     // Lightbox state — set by the image-lightbox CustomEvent from ImageBlockView
     const [lightboxSrc, setLightboxSrc] = useState<string | null>(null)
     const [lightboxAlt, setLightboxAlt] = useState('')
@@ -272,20 +282,28 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
     const [frontmatter, setFrontmatter] = useState<FrontmatterData | null>(null)
     const [showMetadata, setShowMetadata] = useState(false)
     const frontmatterRef = useRef<FrontmatterData | null>(null)
+    // Incremented on ProseMirror transactions so EditorToolbar updates active formatting states
+    const [selectionTick, setSelectionTick] = useState(0)
 
-    // Keep threads ref in sync with plugin state
+    // Keep threads ref in sync with plugin state and auto-open Comments canvas
+    // when a new comment is created or a comment highlight is clicked
     const handleCommentStateChange = useCallback((state: CommentPluginState) => {
       setCommentState(state)
       commentThreadsRef.current = state.threads
+      if (state.activeCommentId && state.activeCommentId !== prevActiveCommentIdRef.current) {
+        setSidePanelMode('comments')
+      }
+      prevActiveCommentIdRef.current = state.activeCommentId
     }, [])
 
-    const getContent = useCallback(() => {
-      if (!viewRef.current) return ''
-      return serializeWithComments(viewRef.current, commentThreadsRef.current, frontmatterRef.current)
-    }, [])
-
-    const setContent = useCallback((content: string) => {
+    const applyContentToView = useCallback((
+      content: string,
+      options?: { preserveScroll?: boolean; skipSourceUpdate?: boolean }
+    ) => {
       if (!viewRef.current) return
+
+      const prevScrollTop = options?.preserveScroll ? scrollContainerRef.current?.scrollTop ?? 0 : 0
+      const prevSelectionAnchor = options?.preserveScroll ? viewRef.current.state.selection.anchor : null
 
       const { doc, threads, frontmatter: fm } = parseWithComments(content)
       if (!doc) return
@@ -294,16 +312,41 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       frontmatterRef.current = fm
       setFrontmatter(fm)
 
-      const newState = EditorState.create({
+      if (!options?.skipSourceUpdate) {
+        sourceMarkdownRef.current = content
+        setSourceMarkdown(content)
+      }
+
+      let newState = EditorState.create({
         doc,
         plugins: viewRef.current.state.plugins
       })
+
+      // Preserve cursor position cleanly during real-time external updates
+      if (prevSelectionAnchor !== null) {
+        const clampedPos = Math.max(0, Math.min(prevSelectionAnchor, doc.content.size))
+        try {
+          newState = newState.apply(
+            newState.tr.setSelection(TextSelection.near(newState.doc.resolve(clampedPos)))
+          )
+        } catch {
+          // Fall back to default selection if resolved position is not a valid text slot
+        }
+      }
+
       viewRef.current.updateState(newState)
+
+      if (options?.preserveScroll && scrollContainerRef.current) {
+        requestAnimationFrame(() => {
+          if (scrollContainerRef.current) {
+            scrollContainerRef.current.scrollTop = prevScrollTop
+          }
+        })
+      }
 
       // EditorState.create() resets all plugin states to initial values.
       // Re-apply showWidgets so side-by-side view survives content reloads
-      // (e.g. tab switches). The committed doc is re-fetched separately
-      // by the filePath effect.
+      // (e.g. tab switches or live disk updates).
       if (showEditsRef.current) {
         viewRef.current.dispatch(
           viewRef.current.state.tr.setMeta(progressPluginKey, {
@@ -312,30 +355,68 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
         )
       }
 
-      // Load thread data into the comment plugin
+      // Load thread data into the comment plugin (highlights stay visible in doc)
       if (threads.size > 0) {
+        commentThreadsRef.current = threads
         viewRef.current.dispatch(
           viewRef.current.state.tr.setMeta(commentPluginKey, {
             threads,
             showComments: true
           } satisfies CommentPluginMeta)
         )
+      } else {
+        commentThreadsRef.current = new Map()
+      }
+
+      // Notify diff / progress listeners to refresh git gutter indicators on live disk updates
+      if (options?.preserveScroll && !options?.skipSourceUpdate) {
+        window.dispatchEvent(new Event('file:externalUpdated'))
       }
     }, [])
 
+    const setContent = useCallback((content: string, options?: { preserveScroll?: boolean }) => {
+      if (sourceSyncTimerRef.current) {
+        clearTimeout(sourceSyncTimerRef.current)
+        sourceSyncTimerRef.current = null
+      }
+      applyContentToView(content, options)
+    }, [applyContentToView])
+
+    const getContent = useCallback(() => {
+      // If the user edited raw source and saved before the debounce flushed,
+      // apply and return the latest raw source immediately.
+      if (sourceSyncTimerRef.current) {
+        clearTimeout(sourceSyncTimerRef.current)
+        sourceSyncTimerRef.current = null
+        applyContentToView(sourceMarkdownRef.current, { preserveScroll: true, skipSourceUpdate: true })
+        return sourceMarkdownRef.current
+      }
+      if (!viewRef.current) return sourceMarkdownRef.current
+      return serializeWithComments(viewRef.current, commentThreadsRef.current, frontmatterRef.current)
+    }, [applyContentToView])
+
     const handleAddComment = useCallback(() => {
       if (!viewRef.current) return
-      addCommentCommand(viewRef.current.state, viewRef.current.dispatch.bind(viewRef.current))
+      const added = addCommentCommand(viewRef.current.state, viewRef.current.dispatch.bind(viewRef.current))
+      if (added) {
+        setSidePanelMode('comments')
+      }
     }, [])
 
     const handleToggleComments = useCallback(() => {
-      if (!viewRef.current) return
-      const pluginState = commentPluginKey.getState(viewRef.current.state)
-      viewRef.current.dispatch(
-        viewRef.current.state.tr.setMeta(commentPluginKey, {
-          showComments: !pluginState?.showComments
-        } satisfies CommentPluginMeta)
-      )
+      setSidePanelMode(prev => toggleCanvasPanelMode(prev, 'comments'))
+    }, [])
+
+    const handleToggleSource = useCallback(() => {
+      setSidePanelMode(prev => {
+        const next = toggleCanvasPanelMode(prev, 'source')
+        if (next === 'source' && viewRef.current) {
+          const serialized = serializeWithComments(viewRef.current, commentThreadsRef.current, frontmatterRef.current)
+          sourceMarkdownRef.current = serialized
+          setSourceMarkdown(serialized)
+        }
+        return next
+      })
     }, [])
 
     const countWords = useCallback((text: string): number => {
@@ -343,6 +424,32 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
         .trim()
         .split(/\s+/)
         .filter(word => word.length > 0).length
+    }, [])
+
+    const handleSourceCodeChange = useCallback((newMarkdown: string) => {
+      sourceMarkdownRef.current = newMarkdown
+      setSourceMarkdown(newMarkdown)
+
+      if (onChange) {
+        const stripped = newMarkdown.replace(/^---\n[\s\S]*?\n---\n?/, '').trim()
+        onChange(newMarkdown, countWords(stripped), stripped.length)
+      }
+
+      if (sourceSyncTimerRef.current) {
+        clearTimeout(sourceSyncTimerRef.current)
+      }
+      sourceSyncTimerRef.current = setTimeout(() => {
+        sourceSyncTimerRef.current = null
+        applyContentToView(newMarkdown, { preserveScroll: true, skipSourceUpdate: true })
+      }, 300)
+    }, [onChange, countWords, applyContentToView])
+
+    useEffect(() => {
+      return () => {
+        if (sourceSyncTimerRef.current) {
+          clearTimeout(sourceSyncTimerRef.current)
+        }
+      }
     }, [])
 
     const handleToggleMetadata = useCallback(() => {
@@ -354,20 +461,54 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       frontmatterRef.current = updated
       setFrontmatter(updated)
 
-      // Trigger onChange to mark the document as dirty
+      // Trigger onChange to mark the document as dirty and refresh Source view
       if (viewRef.current && onChange) {
         const markdown = serializeWithComments(viewRef.current, commentThreadsRef.current, updated)
+        sourceMarkdownRef.current = markdown
+        setSourceMarkdown(markdown)
         const text = viewRef.current.state.doc.textContent
         onChange(markdown, countWords(text), text.length)
       }
     }, [onChange, countWords])
+
+    const getOpenComments = useCallback((): OpenDocumentComment[] => {
+      const view = viewRef.current
+      if (!view) return []
+      const threads = commentThreadsRef.current
+      if (threads.size === 0) return []
+
+      // Collect highlighted text per commentId
+      const textById = new Map<string, string>()
+      view.state.doc.descendants((node) => {
+        if (!node.isText || !node.text) return
+        for (const mark of node.marks) {
+          if (mark.type === schema.marks.comment && mark.attrs.commentId) {
+            const cid = String(mark.attrs.commentId)
+            textById.set(cid, (textById.get(cid) || '') + node.text)
+          }
+        }
+      })
+
+      const results: OpenDocumentComment[] = []
+      for (const [id, thread] of threads.entries()) {
+        if (thread.entries.length === 0) continue
+        results.push({
+          id,
+          highlightedText: textById.get(id) || '',
+          entries: thread.entries
+        })
+      }
+      return results
+    }, [])
 
     useImperativeHandle(ref, () => ({
       getContent,
       setContent,
       addComment: handleAddComment,
       toggleComments: handleToggleComments,
-      toggleMetadata: handleToggleMetadata
+      toggleSource: handleToggleSource,
+      toggleMetadata: handleToggleMetadata,
+      getOpenComments
     }))
 
     useEffect(() => {
@@ -419,11 +560,21 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
         dispatchTransaction(transaction: Transaction) {
           const newState = view.state.apply(transaction)
           view.updateState(newState)
+          if (transaction.docChanged || transaction.selectionSet || transaction.storedMarksSet) {
+            setSelectionTick(t => t + 1)
+          }
 
-          if (transaction.docChanged && onChange) {
-            const markdown = serializeWithComments(view, commentThreadsRef.current, frontmatterRef.current)
+          const commentMeta = transaction.getMeta(commentPluginKey) as CommentPluginMeta | undefined
+          const commentMutated = Boolean(commentMeta?.addEntry || commentMeta?.resolveThread)
+          const latestThreads = commentPluginKey.getState(newState)?.threads ?? commentThreadsRef.current
+          commentThreadsRef.current = latestThreads
+
+          if ((transaction.docChanged || commentMutated) && onChangeRef.current) {
+            const markdown = serializeWithComments(view, latestThreads, frontmatterRef.current)
+            sourceMarkdownRef.current = markdown
+            setSourceMarkdown(markdown)
             const text = newState.doc.textContent
-            onChange(markdown, countWords(text), text.length)
+            onChangeRef.current(markdown, countWords(text), text.length)
           }
         },
         attributes: {
@@ -462,10 +613,10 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       view.focus()
 
       // Emit initial stats
-      if (onChange) {
+      if (onChangeRef.current) {
         const text = view.state.doc.textContent
         const markdown = serializeWithComments(view, commentThreadsRef.current, frontmatterRef.current)
-        onChange(markdown, countWords(text), text.length)
+        onChangeRef.current(markdown, countWords(text), text.length)
       }
 
       // Watch for theme changes (dark class toggle on html element)
@@ -569,12 +720,19 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       }
     }, [filePath, refreshCommittedDoc])
 
-    // Re-fetch committed doc after a git commit so gutter lines and
-    // side-by-side widgets reflect the new HEAD.
+    // Re-fetch committed doc and diff hunks after a git commit or live external disk update
     useEffect(() => {
-      window.addEventListener('git:committed', refreshCommittedDoc)
-      return () => window.removeEventListener('git:committed', refreshCommittedDoc)
-    }, [refreshCommittedDoc])
+      const handleRefresh = () => {
+        refreshCommittedDoc()
+        loadDiffData()
+      }
+      window.addEventListener('git:committed', handleRefresh)
+      window.addEventListener('file:externalUpdated', handleRefresh)
+      return () => {
+        window.removeEventListener('git:committed', handleRefresh)
+        window.removeEventListener('file:externalUpdated', handleRefresh)
+      }
+    }, [refreshCommittedDoc, loadDiffData])
 
     // Toggle side-by-side widgets and CSS Grid layout when showEdits changes.
     // This only controls the widget layer; gutter lines are handled above.
@@ -626,46 +784,129 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
       )
     }, [])
 
+    const handleSendSelectionToCollaborator = useCallback(() => {
+      const view = viewRef.current
+      if (!view) return
+      const { from, to, empty } = view.state.selection
+      if (empty) return
+      const selectedText = view.state.doc.textBetween(from, to, '\n')
+      if (!selectedText.trim()) return
+      sendSelectionToCollaborator({
+        highlightedText: selectedText,
+        filePath: filePathRef.current
+      })
+    }, [])
+
     // Build context menu items
     const contextMenuItems: ContextMenuItem[] = [
       {
         id: 'addComment',
         label: 'Add Comment',
-        shortcut: '\u2318\u2325M',
+        shortcut: 'Ctrl+Alt+M',
         action: () => {
           handleAddComment()
+          handleCloseContextMenu()
+        }
+      },
+      {
+        id: 'sendToCollaborator',
+        label: 'Send to Collaborator',
+        shortcut: 'Ctrl+Shift+L',
+        action: () => {
+          handleSendSelectionToCollaborator()
           handleCloseContextMenu()
         }
       }
     ]
 
-    const hasComments = commentState.showComments && commentState.threads.size > 0
+    const panelTitle =
+      sidePanelMode === 'source'
+        ? 'Markdown Source'
+        : sidePanelMode === 'comments'
+          ? `Comments${commentState.threads.size > 0 ? ` (${commentState.threads.size})` : ''}`
+          : undefined
+
+    const panelIcon =
+      sidePanelMode === 'source'
+        ? <Code2 className="w-3.5 h-3.5 flex-shrink-0" />
+        : sidePanelMode === 'comments'
+          ? <MessageSquare className="w-3.5 h-3.5 flex-shrink-0 text-amber-600 dark:text-amber-400" />
+          : undefined
+
+    const panelContent =
+      sidePanelMode === 'source' ? (
+        <CodeEditor
+          content={sourceMarkdown}
+          filePath={filePath || 'untitled.md'}
+          onChange={handleSourceCodeChange}
+          onSave={onSave || (() => {})}
+        />
+      ) : sidePanelMode === 'comments' ? (
+        <CommentMargin
+          view={viewRef.current}
+          commentState={commentState}
+          author={commentAuthor}
+          filePath={filePath}
+        />
+      ) : null
 
     return (
-      <div className="relative h-full flex flex-col">
-        {/* Frontmatter metadata panel — sits above the editor */}
+      <div className="relative h-full flex flex-col bg-background">
+        {/* Slim markdown formatting toolbar */}
+        <EditorToolbar
+          view={viewRef.current}
+          selectionTick={selectionTick}
+          hasMetadata={(frontmatter?.fields.length ?? 0) > 0}
+          showMetadata={showMetadata}
+          onToggleMetadata={handleToggleMetadata}
+          commentCount={commentState.threads.size}
+          sidePanelMode={sidePanelMode}
+          onToggleSource={handleToggleSource}
+          onToggleComments={handleToggleComments}
+          onAddComment={handleAddComment}
+        />
+
+        {/* Frontmatter metadata panel — collapsible drawer below the toolbar */}
         <MetadataPanel
           fields={frontmatter?.fields ?? []}
           onChange={handleFrontmatterChange}
           isOpen={showMetadata}
           onToggle={handleToggleMetadata}
+          hideToggleButton
         />
-        <div className="relative flex-1 min-h-0">
+
+        {/* Rendered Markdown canvas + unified resizable sidepanel (Source or Comments) */}
+        <CanvasSplitLayout
+          panelOpen={sidePanelMode !== null}
+          panelTitle={panelTitle}
+          panelIcon={panelIcon}
+          panelContent={panelContent}
+          panelPercent={effectivePanelPercent}
+          onPanelPercentChange={handlePanelPercentChange}
+          onClosePanel={() => setSidePanelMode(null)}
+          resizeTitle={
+            sidePanelMode === 'source'
+              ? 'Drag to resize Markdown source panel'
+              : 'Drag to resize Comments panel'
+          }
+        >
           <div
-            ref={editorRef}
-            className={`h-full overflow-auto thin-scrollbar${commentState.showComments ? '' : ' comments-hidden'}`}
-            style={hasComments ? { paddingRight: '300px' } : undefined}
-          />
+            ref={scrollContainerRef}
+            className="h-full overflow-auto thin-scrollbar"
+          >
+            <div
+              ref={editorRef}
+              className={cn(
+                'min-h-full transition-[max-width] duration-200',
+                showEdits
+                  ? 'max-w-none px-4 sm:px-6 py-4'
+                  : 'max-w-[780px] mx-auto px-4 sm:px-8 py-6'
+              )}
+            />
+          </div>
           <SlashMenu
             state={slashMenuState}
             onSelect={handleSlashMenuSelect}
-          />
-          {/* Comment margin panel */}
-          <CommentMargin
-            view={viewRef.current}
-            commentState={commentState}
-            author={commentAuthor}
-            filePath={filePath}
           />
           {/* Right-click context menu */}
           {commentState.contextMenu && (
@@ -683,7 +924,7 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
               onClose={() => setLightboxSrc(null)}
             />
           )}
-        </div>
+        </CanvasSplitLayout>
       </div>
     )
   }

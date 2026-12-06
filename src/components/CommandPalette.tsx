@@ -1,4 +1,12 @@
+/**
+ * CommandPalette Component
+ *
+ * Keyboard-driven command launcher triggered by Ctrl+P / Cmd+P or the header pill.
+ * Supports fuzzy substring filtering, arrow key navigation, and instant execution.
+ */
+
 import { useEffect, useState, useCallback } from 'react'
+import { Search } from 'lucide-react'
 import { cn } from '../lib/utils'
 
 interface Command {
@@ -45,7 +53,7 @@ export function CommandPalette({ open, onOpenChange, commands }: CommandPaletteP
 
     if (e.key === 'Enter' && filteredCommands.length > 0) {
       e.preventDefault()
-      filteredCommands[selectedIndex].action()
+      filteredCommands[selectedIndex]?.action()
       onOpenChange(false)
       return
     }
@@ -71,35 +79,41 @@ export function CommandPalette({ open, onOpenChange, commands }: CommandPaletteP
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh]"
+      className="fixed inset-0 z-50 flex items-start justify-center pt-[16vh] p-4"
       onClick={() => onOpenChange(false)}
     >
-      <div className="fixed inset-0 bg-background/80 backdrop-blur-sm" />
+      <div className="fixed inset-0 bg-black/45 backdrop-blur-sm" />
       <div
-        className="relative bg-popover border border-border rounded-lg shadow-lg w-full max-w-lg overflow-hidden"
+        className="relative bg-popover/95 backdrop-blur-md border border-border rounded-xl shadow-2xl w-full max-w-lg overflow-hidden"
         onClick={e => e.stopPropagation()}
       >
-        <input
-          autoFocus
-          type="text"
-          value={query}
-          onChange={e => setQuery(e.target.value)}
-          placeholder="Type a command..."
-          className="w-full px-4 py-3 bg-transparent border-b border-border outline-none text-foreground placeholder:text-muted-foreground"
-        />
-        <div className="max-h-80 overflow-y-auto p-2">
+        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-border">
+          <Search className="w-4 h-4 text-muted-foreground flex-shrink-0" />
+          <input
+            autoFocus
+            type="text"
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            placeholder="Type a command..."
+            className="w-full bg-transparent outline-none text-sm text-foreground placeholder:text-muted-foreground"
+          />
+        </div>
+        <div className="max-h-80 overflow-y-auto thin-scrollbar p-1.5">
           {filteredCommands.length === 0 ? (
-            <div className="px-3 py-2 text-sm text-muted-foreground">
-              No commands found
+            <div className="px-3 py-6 text-center text-sm text-muted-foreground">
+              No matching commands
             </div>
           ) : (
             filteredCommands.map((cmd, index) => (
               <button
                 key={cmd.id}
                 className={cn(
-                  'w-full px-3 py-2 rounded flex items-center justify-between text-left',
-                  index === selectedIndex && 'bg-accent'
+                  'w-full px-3 py-2 rounded-lg flex items-center justify-between text-left text-sm transition-colors',
+                  index === selectedIndex
+                    ? 'bg-accent text-accent-foreground font-medium'
+                    : 'text-foreground/90 hover:bg-accent/60'
                 )}
+                onMouseEnter={() => setSelectedIndex(index)}
                 onClick={() => {
                   cmd.action()
                   onOpenChange(false)
@@ -107,13 +121,17 @@ export function CommandPalette({ open, onOpenChange, commands }: CommandPaletteP
               >
                 <span>{cmd.label}</span>
                 {cmd.shortcut && (
-                  <kbd className="text-xs text-muted-foreground bg-muted px-2 py-0.5 rounded">
+                  <kbd className="text-[11px] font-mono text-muted-foreground bg-muted/90 border border-border/70 px-1.5 py-0.5 rounded-md">
                     {cmd.shortcut}
                   </kbd>
                 )}
               </button>
             ))
           )}
+        </div>
+        <div className="flex items-center justify-between px-4 py-2 bg-muted/40 border-t border-border text-[11px] text-muted-foreground">
+          <span>↑↓ Navigate · ↵ Run</span>
+          <span>Esc Close</span>
         </div>
       </div>
     </div>

@@ -1,41 +1,58 @@
 /**
  * CommentThread Component
  *
- * Displays a single comment thread with all entries (author + text),
- * a reply input, and a "Mark resolved" button.
+ * Displays a single comment thread card inside the Canvas sidepanel with
+ * an optional quoted text preview, all entries (author + text), a reply input,
+ * a one-click "Ask Agent" action, and a "Resolve" button.
  */
 
+import { Sparkles, Check } from 'lucide-react'
 import { CommentThread as CommentThreadType } from '../../lib/comments'
 import { CommentInput } from './CommentInput'
 
 interface CommentThreadProps {
   thread: CommentThreadType
+  highlightedText?: string
   isActive: boolean
   onClick: () => void
-  onAddReply: (text: string) => void
+  onAddReply: (text: string, options?: { sendToAgent?: boolean }) => void
+  onSendThreadToAgent: () => void
   onResolve: () => void
 }
 
 export function CommentThreadView({
-  thread, isActive, onClick, onAddReply, onResolve
+  thread,
+  highlightedText,
+  isActive,
+  onClick,
+  onAddReply,
+  onSendThreadToAgent,
+  onResolve
 }: CommentThreadProps) {
   return (
     <div
       className={`
-        border rounded-lg p-3 text-xs cursor-pointer transition-all
+        border rounded-xl p-3 text-xs cursor-pointer transition-all
         ${isActive
-          ? 'border-yellow-400 dark:border-yellow-500 bg-background shadow-sm'
-          : 'border-border bg-muted/30 hover:bg-muted/50'
+          ? 'border-amber-400/80 dark:border-amber-500/70 bg-popover shadow-md'
+          : 'border-border bg-muted/40 hover:bg-muted/70'
         }
       `}
       onClick={onClick}
     >
+      {/* Quoted highlighted text from the document */}
+      {highlightedText && (
+        <div className="mb-2 pl-2 border-l-2 border-amber-400/80 text-[11px] text-muted-foreground italic line-clamp-2">
+          &ldquo;{highlightedText}&rdquo;
+        </div>
+      )}
+
       {/* Thread entries */}
       <div className="space-y-2">
         {thread.entries.map((entry, i) => (
           <div key={i}>
             <span className="font-semibold text-foreground">{entry.author}</span>
-            <p className="text-muted-foreground mt-0.5 whitespace-pre-wrap">{entry.text}</p>
+            <p className="text-muted-foreground mt-0.5 whitespace-pre-wrap leading-relaxed">{entry.text}</p>
           </div>
         ))}
 
@@ -44,20 +61,33 @@ export function CommentThreadView({
         )}
       </div>
 
-      {/* Reply input + resolve — only shown when active */}
+      {/* Reply input + actions — shown when active */}
       {isActive && (
-        <div className="mt-2 space-y-2" onClick={e => e.stopPropagation()}>
+        <div className="mt-2.5 space-y-2" onClick={e => e.stopPropagation()}>
           <CommentInput
-            onSubmit={(text) => onAddReply(text)}
+            onSubmit={(text, options) => onAddReply(text, options)}
             autoFocus={thread.entries.length === 0}
           />
           {thread.entries.length > 0 && (
-            <button
-              onClick={onResolve}
-              className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-            >
-              Mark resolved
-            </button>
+            <div className="flex items-center justify-between pt-1.5 border-t border-border/70">
+              <button
+                type="button"
+                onClick={onSendThreadToAgent}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline"
+                title="Ask Collaborator to address this comment thread"
+              >
+                <Sparkles className="w-3 h-3" />
+                Ask Agent
+              </button>
+              <button
+                type="button"
+                onClick={onResolve}
+                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+              >
+                <Check className="w-3 h-3" />
+                Resolve
+              </button>
+            </div>
           )}
         </div>
       )}

@@ -88,8 +88,14 @@ export class ImageBlockView implements NodeView {
    * Relative paths are resolved against the document's directory.
    */
   private resolveSrc(src: string): string {
-    // Already absolute or protocol URL
-    if (src.startsWith('/') || src.startsWith('file://') || src.startsWith('http')) {
+    // Already absolute or protocol URL (including data/blob URLs used in web mode)
+    if (
+      src.startsWith('/') ||
+      src.startsWith('file://') ||
+      src.startsWith('http') ||
+      src.startsWith('data:') ||
+      src.startsWith('blob:')
+    ) {
       return src.startsWith('/') ? `file://${src}` : src
     }
 

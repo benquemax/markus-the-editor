@@ -120,7 +120,7 @@ export function QuakeTerminal({ visible, height, onHeightChange, opacity, onTogg
         "fixed top-0 left-0 right-0 z-50 flex flex-col",
         "shadow-2xl",
         "transition-transform duration-200 ease-in-out",
-        visible ? "translate-y-0" : "-translate-y-full"
+        visible ? "translate-y-0" : "-translate-y-full pointer-events-none"
       )}
       style={{ height }}
     >
@@ -132,6 +132,7 @@ export function QuakeTerminal({ visible, height, onHeightChange, opacity, onTogg
           onTabClick={setActiveTabId}
           onTabClose={handleCloseTab}
           onNewTab={handleNewTab}
+          onHidePanel={onToggle}
         />
       </div>
 

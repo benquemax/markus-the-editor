@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
-import { markdownParser, markdownSerializer } from './markdown'
+import { markdownParser, markdownSerializer, serializeMarkdownWithComments } from './markdown'
 import { schema } from './schema'
+import { extractComments, CommentThread } from '../lib/comments'
 
 describe('Markdown Parser', () => {
   it('should parse plain text', () => {
@@ -256,5 +257,35 @@ describe('Markdown Serializer', () => {
     expect(markdown).toContain('Cell 2')
     expect(markdown).toContain('|')
     expect(markdown).toContain('---')
+  })
+
+  it('should serialize comment marks accurately inside lists and after links with zero offset drift', () => {
+    const commentMark = schema.marks.comment.create({ commentId: 'c1' })
+    const linkMark = schema.marks.link.create({ href: 'https://example.com' })
+    const doc = schema.nodes.doc.create(null, [
+      schema.nodes.heading.create({ level: 2 }, schema.text('Conventions')),
+      schema.nodes.bullet_list.create(null, [
+        schema.nodes.list_item.create(null, [
+          schema.nodes.paragraph.create(null, [
+            schema.text('Analysis follows the standard', [linkMark]),
+            schema.text(' — '),
+            schema.text('Every', [commentMark]),
+            schema.text(' transcript is analysed.')
+          ])
+        ])
+      ])
+    ])
+
+    const threads = new Map<string, CommentThread>([
+      ['c1', { id: 'c1', entries: [{ author: 'Tom', text: 'Is this verified?' }] }]
+    ])
+
+    const md = serializeMarkdownWithComments(doc, threads)
+    expect(md).toContain('[Analysis follows the standard](https://example.com) — <!-- COMMENT: [{"Tom":"Is this verified?"}] -->Every<!-- /COMMENT --> transcript is analysed.')
+
+    const extracted = extractComments(md)
+    expect(extracted.comments).toHaveLength(1)
+    expect(extracted.cleaned.slice(extracted.comments[0].startOffset, extracted.comments[0].endOffset)).toBe('Every')
+    expect(extracted.comments[0].thread.entries).toEqual([{ author: 'Tom', text: 'Is this verified?' }])
   })
 })

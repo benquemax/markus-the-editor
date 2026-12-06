@@ -2,15 +2,18 @@
  * CommentInput Component
  *
  * Text input for adding a new comment or replying to a thread.
- * Supports Enter to submit and Shift+Enter for newline.
- * Integrates @mention autocomplete for tagging collaborators or @markus.
+ * Offers two clear actions matching human-like collaboration:
+ * - Save as Comment (Enter or "Comment" button)
+ * - Send to Agent (Ctrl+Enter or "Send to Agent" button) — records the comment
+ *   on the document and immediately dispatches it to the DSH Collaborator.
  */
 
 import { useState, useRef, useEffect, useCallback } from 'react'
+import { Sparkles } from 'lucide-react'
 import { MentionAutocomplete } from './MentionAutocomplete'
 
 interface CommentInputProps {
-  onSubmit: (text: string) => void
+  onSubmit: (text: string, options?: { sendToAgent?: boolean }) => void
   placeholder?: string
   autoFocus?: boolean
 }
@@ -28,21 +31,16 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
     }
   }, [autoFocus])
 
-  // Detect '@' trigger and compute mention query
   const updateMentionState = useCallback(() => {
     const textarea = textareaRef.current
     if (!textarea) return
 
     const cursorPos = textarea.selectionStart
     const textBefore = text.slice(0, cursorPos)
-
-    // Find the last '@' before cursor that's either at start or preceded by whitespace
     const atMatch = textBefore.match(/(^|[\s])@([^\s]*)$/)
 
     if (atMatch) {
       setMentionQuery(atMatch[2])
-
-      // Calculate anchor position relative to the container
       if (containerRef.current) {
         const containerRect = containerRef.current.getBoundingClientRect()
         const textareaRect = textarea.getBoundingClientRect()
@@ -61,22 +59,31 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
     setText(e.target.value)
   }, [])
 
-  // Update mention state whenever text or cursor changes
   useEffect(() => {
     updateMentionState()
   }, [text, updateMentionState])
 
+  const submit = useCallback((sendToAgent: boolean) => {
+    const trimmed = text.trim()
+    if (!trimmed) return
+    onSubmit(trimmed, { sendToAgent })
+    setText('')
+    setMentionQuery(null)
+    setMentionAnchor(null)
+  }, [text, onSubmit])
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Let MentionAutocomplete handle keys when it's active
     if (mentionQuery !== null) return
+
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      submit(true)
+      return
+    }
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (text.trim()) {
-        onSubmit(text.trim())
-        setText('')
-        setMentionQuery(null)
-      }
+      submit(false)
     }
   }
 
@@ -87,8 +94,6 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
     const cursorPos = textarea.selectionStart
     const textBefore = text.slice(0, cursorPos)
     const textAfter = text.slice(cursorPos)
-
-    // Replace the @query with @name
     const atIndex = textBefore.lastIndexOf('@')
     const newText = textBefore.slice(0, atIndex) + '@' + name + ' ' + textAfter
 
@@ -96,10 +101,9 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
     setMentionQuery(null)
     setMentionAnchor(null)
 
-    // Restore focus and cursor position after state update
     requestAnimationFrame(() => {
       if (textareaRef.current) {
-        const newCursorPos = atIndex + name.length + 2 // +2 for '@' and space
+        const newCursorPos = atIndex + name.length + 2
         textareaRef.current.focus()
         textareaRef.current.setSelectionRange(newCursorPos, newCursorPos)
       }
@@ -111,8 +115,10 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
     setMentionAnchor(null)
   }, [])
 
+  const hasText = text.trim().length > 0
+
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative space-y-1.5">
       {mentionQuery !== null && (
         <MentionAutocomplete
           query={mentionQuery}
@@ -127,10 +133,31 @@ export function CommentInput({ onSubmit, placeholder, autoFocus = false }: Comme
         onChange={handleChange}
         onKeyDown={handleKeyDown}
         onClick={updateMentionState}
-        placeholder={placeholder ?? 'Tag @markus or someone else'}
-        className="w-full text-xs p-2 border border-border rounded bg-background text-foreground resize-none focus:outline-none focus:ring-1 focus:ring-ring"
+        placeholder={placeholder ?? 'Add a comment... (Enter to post, Ctrl+Enter for agent)'}
+        className="w-full text-xs p-2 border border-border rounded-lg bg-background text-foreground resize-none focus:outline-none focus:ring-2 focus:ring-ring/40"
         rows={2}
       />
+      <div className="flex items-center justify-end gap-1.5">
+        <button
+          type="button"
+          disabled={!hasText}
+          onClick={() => submit(false)}
+          className="px-2 py-1 text-[11px] font-medium rounded-md border border-border bg-background text-foreground hover:bg-accent disabled:opacity-40 transition-colors"
+          title="Save as margin comment (Enter)"
+        >
+          Comment
+        </button>
+        <button
+          type="button"
+          disabled={!hasText}
+          onClick={() => submit(true)}
+          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition-colors"
+          title="Post comment and send immediately to Collaborator (Ctrl+Enter)"
+        >
+          <Sparkles className="w-3 h-3" />
+          Send to Agent
+        </button>
+      </div>
     </div>
   )
 }

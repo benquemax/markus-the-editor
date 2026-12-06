@@ -1,16 +1,17 @@
 /**
  * FileViewer Router Component
  *
- * Routes to the appropriate viewer/editor based on file type.
- * This is the main entry point for displaying file content.
+ * Routes to the appropriate viewer/editor based on file type and exposes a
+ * unified imperative handle (`FileViewerHandle`) for content retrieval,
+ * comments, metadata drawer toggles, and canvas source-panel toggles.
  */
 
 import { forwardRef, useImperativeHandle, useRef } from 'react'
-import { ProseMirrorEditor, ProseMirrorEditorHandle } from '../../editor/ProseMirrorEditor'
-import { ImageViewer } from './ImageViewer'
+import { ProseMirrorEditor, ProseMirrorEditorHandle, OpenDocumentComment } from '../../editor/ProseMirrorEditor'
+import { ImageViewer, ImageViewerHandle } from './ImageViewer'
 import { VideoPlayer } from './VideoPlayer'
 import { JsonEditor } from './JsonEditor'
-import { HtmlEditor } from './HtmlEditor'
+import { HtmlEditor, HtmlEditorHandle } from './HtmlEditor'
 import { CodeEditor, CodeEditorHandle } from './CodeEditor'
 import { Tab } from '../TabBar'
 import { FileQuestion } from 'lucide-react'
@@ -18,17 +19,22 @@ import { FileQuestion } from 'lucide-react'
 interface FileViewerProps {
   tab: Tab
   onContentChange: (content: string, wordCount: number, charCount: number) => void
+  onBinaryChange?: (binaryData: string) => void
   onSave: () => void
   commentAuthor?: string
   showEdits?: boolean
+  canvasPanelPercent?: number
+  onCanvasPanelPercentChange?: (percent: number) => void
 }
 
 export interface FileViewerHandle {
-  setContent: (content: string) => void
+  setContent: (content: string, options?: { preserveScroll?: boolean }) => void
   getContent: () => string
   addComment: () => void
   toggleComments: () => void
+  toggleSource: () => void
   toggleMetadata: () => void
+  getOpenComments: () => OpenDocumentComment[]
 }
 
 /**
@@ -50,23 +56,34 @@ function UnsupportedViewer({ filePath }: { filePath: string | null }) {
 }
 
 export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
-  function FileViewer({ tab, onContentChange, onSave, commentAuthor, showEdits }, ref) {
+  function FileViewer(
+    {
+      tab,
+      onContentChange,
+      onBinaryChange,
+      onSave,
+      commentAuthor,
+      showEdits,
+      canvasPanelPercent,
+      onCanvasPanelPercentChange
+    },
+    ref
+  ) {
     const proseMirrorRef = useRef<ProseMirrorEditorHandle>(null)
+    const htmlEditorRef = useRef<HtmlEditorHandle>(null)
+    const imageViewerRef = useRef<ImageViewerHandle>(null)
     const codeEditorRef = useRef<CodeEditorHandle>(null)
 
-    // Expose methods for parent components
     useImperativeHandle(ref, () => ({
-      setContent: (content: string) => {
+      setContent: (content: string, options?: { preserveScroll?: boolean }) => {
         if (proseMirrorRef.current) {
-          proseMirrorRef.current.setContent(content)
+          proseMirrorRef.current.setContent(content, options)
         }
       },
       getContent: () => {
-        // For markdown files, use ProseMirror
         if (proseMirrorRef.current) {
           return proseMirrorRef.current.getContent()
         }
-        // For code files, use CodeEditor's direct Monaco access
         if (codeEditorRef.current) {
           return codeEditorRef.current.getContent()
         }
@@ -78,15 +95,27 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
       toggleComments: () => {
         proseMirrorRef.current?.toggleComments()
       },
+      toggleSource: () => {
+        if (proseMirrorRef.current) {
+          proseMirrorRef.current.toggleSource()
+        } else if (htmlEditorRef.current) {
+          htmlEditorRef.current.toggleSource()
+        }
+      },
       toggleMetadata: () => {
-        proseMirrorRef.current?.toggleMetadata()
+        if (proseMirrorRef.current) {
+          proseMirrorRef.current.toggleMetadata()
+        } else if (imageViewerRef.current) {
+          imageViewerRef.current.toggleMetadata()
+        }
+      },
+      getOpenComments: () => {
+        return proseMirrorRef.current?.getOpenComments() ?? []
       }
     }), [tab.content])
 
     // Handle content changes for non-markdown editors
     const handleTextContentChange = (content: string) => {
-      // For text editors like JSON/HTML, we pass 0 for word/char counts
-      // since these metrics aren't meaningful for code
       onContentChange(content, 0, 0)
     }
 
@@ -101,6 +130,8 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
             onSave={onSave}
             commentAuthor={commentAuthor}
             showEdits={showEdits}
+            canvasPanelPercent={canvasPanelPercent}
+            onCanvasPanelPercentChange={onCanvasPanelPercentChange}
           />
         )
 
@@ -110,8 +141,12 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
         }
         return (
           <ImageViewer
+            ref={imageViewerRef}
             data={tab.binaryData}
             filePath={tab.filePath || ''}
+            isDirty={tab.isDirty}
+            onBinaryChange={onBinaryChange}
+            onSave={onSave}
           />
         )
 
@@ -138,14 +173,17 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
       case 'html':
         return (
           <HtmlEditor
+            ref={htmlEditorRef}
             content={tab.content}
+            filePath={tab.filePath}
             onChange={handleTextContentChange}
             onSave={onSave}
+            canvasPanelPercent={canvasPanelPercent}
+            onCanvasPanelPercentChange={onCanvasPanelPercentChange}
           />
         )
 
       default:
-        // For unknown file types, open in code editor mode
         return (
           <CodeEditor
             ref={codeEditorRef}

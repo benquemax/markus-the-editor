@@ -177,9 +177,9 @@ export function createMenu(window: BrowserWindow, callbacks: MenuCallbacks): Men
           click: () => window.webContents.send('menu:toggleWorkspace')
         },
         {
-          label: 'Toggle Agent',
-          accelerator: 'CmdOrCtrl+M',
-          click: () => window.webContents.send('menu:toggleAgent')
+          label: 'Toggle Collaborator (Markus)',
+          accelerator: 'CmdOrCtrl+Shift+C',
+          click: () => window.webContents.send('menu:toggleCollaborator')
         },
         {
           label: 'Toggle Terminal',

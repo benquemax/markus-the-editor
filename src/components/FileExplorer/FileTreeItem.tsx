@@ -29,22 +29,22 @@ interface FileTreeItemProps {
 /**
  * Returns the appropriate icon for a file based on its type.
  */
-function getFileIcon(filePath: string) {
+function getFileIconMeta(filePath: string) {
   const fileType = getFileType(filePath)
 
   switch (fileType) {
     case 'markdown':
-      return FileText
+      return { Icon: FileText, color: 'text-blue-500/80 dark:text-blue-400/80' }
     case 'image':
-      return Image
+      return { Icon: Image, color: 'text-emerald-500/80 dark:text-emerald-400/80' }
     case 'video':
-      return Film
+      return { Icon: Film, color: 'text-purple-500/80 dark:text-purple-400/80' }
     case 'json':
-      return Braces
+      return { Icon: Braces, color: 'text-amber-500/80 dark:text-amber-400/80' }
     case 'html':
-      return Code
+      return { Icon: Code, color: 'text-orange-500/80 dark:text-orange-400/80' }
     default:
-      return File
+      return { Icon: File, color: 'text-muted-foreground' }
   }
 }
 
@@ -191,14 +191,17 @@ export function FileTreeItem({
     onFileDrop?.(node.path)
   }
 
-  const FileIcon = isDirectory ? Folder : getFileIcon(node.path)
+  const iconMeta = isDirectory
+    ? { Icon: Folder, color: 'text-muted-foreground' }
+    : getFileIconMeta(node.path)
+  const FileIcon = iconMeta.Icon
   const gitStatusClass = node.gitStatus ? getGitStatusClass(node.gitStatus) : ''
 
   return (
     <div
       className={cn(
-        'group flex items-center gap-1 px-1 py-0.5 cursor-pointer hover:bg-accent text-sm select-none',
-        isSelected && 'bg-accent',
+        'group flex items-center gap-1.5 mx-1 px-1.5 py-1 rounded-md cursor-pointer hover:bg-accent/70 text-xs select-none transition-colors',
+        isSelected && 'bg-accent text-foreground font-medium',
         isDragOver && 'ring-2 ring-primary bg-primary/10'
       )}
       style={{ paddingLeft }}
@@ -229,7 +232,7 @@ export function FileTreeItem({
       {!isDirectory && <div className="w-4" />}
 
       {/* File/folder icon */}
-      <FileIcon className={cn('w-4 h-4 flex-shrink-0', isDirectory ? 'text-muted-foreground' : 'text-muted-foreground')} />
+      <FileIcon className={cn('w-3.5 h-3.5 flex-shrink-0', iconMeta.color)} />
 
       {/* File/folder name with git status color */}
       <span className={cn('truncate flex-1', gitStatusClass)}>

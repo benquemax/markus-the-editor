@@ -8,6 +8,7 @@
 import { useEffect, useRef, useCallback, useImperativeHandle, forwardRef } from 'react'
 import Editor, { OnMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
+import { useDarkMode } from '../../lib/useDarkMode'
 
 export interface CodeEditorHandle {
   getContent: () => string
@@ -123,8 +124,8 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
     }
   }), [content])
 
-  // Detect if we're in dark mode
-  const isDarkMode = document.documentElement.classList.contains('dark')
+  // Reactively track dark mode so Monaco switches theme immediately
+  const isDarkMode = useDarkMode()
   const language = getLanguageFromPath(filePath)
 
   const handleEditorDidMount: OnMount = useCallback((editor, monaco) => {

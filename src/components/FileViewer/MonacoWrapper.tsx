@@ -5,9 +5,10 @@
  * Provides syntax highlighting, code folding, and theme integration.
  */
 
-import { useEffect, useRef, useCallback } from 'react'
+import { useRef, useCallback } from 'react'
 import Editor, { OnMount, BeforeMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
+import { useDarkMode } from '../../lib/useDarkMode'
 
 interface MonacoWrapperProps {
   value: string
@@ -26,8 +27,8 @@ export function MonacoWrapper({
 }: MonacoWrapperProps) {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
 
-  // Detect if we're in dark mode
-  const isDarkMode = document.documentElement.classList.contains('dark')
+  // Reactively track dark mode so Monaco switches theme immediately
+  const isDarkMode = useDarkMode()
 
   const handleEditorWillMount: BeforeMount = useCallback((monaco) => {
     // Configure JSON language features
@@ -57,13 +58,6 @@ export function MonacoWrapper({
   const handleChange = useCallback((value: string | undefined) => {
     onChange(value || '')
   }, [onChange])
-
-  // Update theme when dark mode changes
-  useEffect(() => {
-    if (editorRef.current) {
-      // Theme is handled by the Editor component automatically
-    }
-  }, [isDarkMode])
 
   return (
     <Editor

@@ -1,0 +1,1 @@
+export { CollaboratorPanel } from './CollaboratorPanel'

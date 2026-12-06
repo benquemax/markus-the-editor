@@ -1,4 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type {
+  CollaboratorTurnRequest,
+  DshConfigOption,
+  DshRuntimeInfo,
+  DshSettings,
+  DshStatus,
+  DshStreamEvent,
+  McpServerConfig
+} from './dsh/types'
 
 export interface FileEntry {
   name: string
@@ -29,17 +38,20 @@ export interface ElectronAPI {
     onExit: (callback: (data: { id: string; exitCode: number }) => void) => () => void
   }
   file: {
-    save: (content: string) => Promise<{ success: boolean; filePath?: string; error?: string }>
+    save: (content: string, filePath?: string) => Promise<{ success: boolean; filePath?: string; error?: string }>
+    saveBinary: (base64Data: string, filePath?: string) => Promise<{ success: boolean; filePath?: string; error?: string }>
     saveAs: (content: string) => Promise<{ success: boolean; filePath?: string; error?: string }>
     open: () => Promise<void>
     openPath: (path: string) => Promise<{ success: boolean; error?: string }>
     readBinary: (path: string) => Promise<{ success: boolean; data?: string; error?: string }>
     getCurrentPath: () => Promise<string | null>
+    watch: (filePath: string) => Promise<{ success: boolean }>
+    unwatch: (filePath: string) => Promise<{ success: boolean }>
     onNew: (callback: () => void) => () => void
     onOpened: (callback: (data: { content: string; filePath: string }) => void) => () => void
     onBinaryOpened: (callback: (data: { data: string; filePath: string }) => void) => () => void
     onRequestContent: (callback: () => void) => () => void
-    onExternalChange: (callback: (data: { content: string }) => void) => () => void
+    onExternalChange: (callback: (data: { filePath: string; content?: string; data?: string; isBinary?: boolean }) => void) => () => void
   }
   dialog: {
     showMessage: (options: {
@@ -137,6 +149,7 @@ export interface ElectronAPI {
     onToggleShowEdits: (callback: () => void) => () => void
     onOpenSettings: (callback: () => void) => () => void
     onToggleTerminal: (callback: () => void) => () => void
+    onToggleCollaborator: (callback: () => void) => () => void
   }
   explorer: {
     readDirectory: (path: string) => Promise<{ success: boolean; entries?: FileEntry[]; error?: string }>
@@ -171,10 +184,21 @@ export interface ElectronAPI {
     onExportOdt: (callback: () => void) => () => void
     onExportHtml: (callback: () => void) => () => void
   }
-  markus: {
-    // The agent lives in the external opencode-voice server (HTTP+SSE from
-    // the renderer); only the menu toggle goes through IPC.
-    onToggleAgent: (callback: () => void) => () => void
+  dsh: {
+    getStatus: () => Promise<DshStatus>
+    getSettings: () => Promise<DshSettings>
+    setSettings: (patch: Partial<DshSettings>) => Promise<DshSettings>
+    discoverMcpServers: () => Promise<McpServerConfig[]>
+    getRuntimeInfo: () => Promise<DshRuntimeInfo>
+    installBundled: () => Promise<{ success: boolean; info: DshRuntimeInfo; error?: string }>
+    connect: (cwd: string) => Promise<DshStatus>
+    newSession: (cwd: string) => Promise<DshStatus>
+    setConfigOption: (configId: string, value: string) => Promise<{ success: boolean; configOptions?: DshConfigOption[]; error?: string }>
+    prompt: (req: CollaboratorTurnRequest) => Promise<{ success: boolean; error?: string }>
+    verifyNow: (params: { cwd: string; activeFilePath?: string | null; comments?: CollaboratorTurnRequest['comments'] }) => Promise<{ success: boolean; error?: string }>
+    cancel: () => Promise<{ success: boolean }>
+    resolvePermission: (requestId: string, optionId: 'allow-once' | 'reject-once' | 'cancel') => Promise<{ success: boolean }>
+    onEvent: (callback: (event: DshStreamEvent) => void) => () => void
   }
 }
 
@@ -196,12 +220,15 @@ const api: ElectronAPI = {
     }
   },
   file: {
-    save: (content) => ipcRenderer.invoke('file:save', content),
+    save: (content, filePath) => ipcRenderer.invoke('file:save', content, filePath),
+    saveBinary: (base64Data, filePath) => ipcRenderer.invoke('file:saveBinary', base64Data, filePath),
     saveAs: (content) => ipcRenderer.invoke('file:saveAs', content),
     open: () => ipcRenderer.invoke('file:open'),
     openPath: (path) => ipcRenderer.invoke('file:openPath', path),
     readBinary: (path) => ipcRenderer.invoke('file:readBinary', path),
     getCurrentPath: () => ipcRenderer.invoke('file:getCurrentPath'),
+    watch: (filePath) => ipcRenderer.invoke('file:watch', filePath),
+    unwatch: (filePath) => ipcRenderer.invoke('file:unwatch', filePath),
     onNew: (callback) => {
       const handler = () => callback()
       ipcRenderer.on('file:new', handler)
@@ -223,7 +250,7 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener('file:requestContent', handler)
     },
     onExternalChange: (callback) => {
-      const handler = (_: unknown, data: { content: string }) => callback(data)
+      const handler = (_: unknown, data: { filePath: string; content?: string; data?: string; isBinary?: boolean }) => callback(data)
       ipcRenderer.on('file:externalChange', handler)
       return () => ipcRenderer.removeListener('file:externalChange', handler)
     }
@@ -316,6 +343,11 @@ const api: ElectronAPI = {
       const handler = () => callback()
       ipcRenderer.on('menu:toggleTerminal', handler)
       return () => ipcRenderer.removeListener('menu:toggleTerminal', handler)
+    },
+    onToggleCollaborator: (callback) => {
+      const handler = () => callback()
+      ipcRenderer.on('menu:toggleCollaborator', handler)
+      return () => ipcRenderer.removeListener('menu:toggleCollaborator', handler)
     }
   },
   explorer: {
@@ -379,13 +411,24 @@ const api: ElectronAPI = {
       return () => ipcRenderer.removeListener('menu:exportHtml', handler)
     }
   },
-  markus: {
-    // The agent itself lives in the external opencode-voice server (HTTP+SSE
-    // from the renderer); only the menu toggle goes through IPC.
-    onToggleAgent: (callback) => {
-      const handler = () => callback()
-      ipcRenderer.on('menu:toggleAgent', handler)
-      return () => ipcRenderer.removeListener('menu:toggleAgent', handler)
+  dsh: {
+    getStatus: () => ipcRenderer.invoke('dsh:getStatus'),
+    getSettings: () => ipcRenderer.invoke('dsh:getSettings'),
+    setSettings: (patch) => ipcRenderer.invoke('dsh:setSettings', patch),
+    discoverMcpServers: () => ipcRenderer.invoke('dsh:discoverMcpServers'),
+    getRuntimeInfo: () => ipcRenderer.invoke('dsh:getRuntimeInfo'),
+    installBundled: () => ipcRenderer.invoke('dsh:installBundled'),
+    connect: (cwd) => ipcRenderer.invoke('dsh:connect', cwd),
+    newSession: (cwd) => ipcRenderer.invoke('dsh:newSession', cwd),
+    setConfigOption: (configId, value) => ipcRenderer.invoke('dsh:setConfigOption', configId, value),
+    prompt: (req) => ipcRenderer.invoke('dsh:prompt', req),
+    verifyNow: (params) => ipcRenderer.invoke('dsh:verifyNow', params),
+    cancel: () => ipcRenderer.invoke('dsh:cancel'),
+    resolvePermission: (requestId, optionId) => ipcRenderer.invoke('dsh:resolvePermission', requestId, optionId),
+    onEvent: (callback) => {
+      const handler = (_: unknown, event: DshStreamEvent) => callback(event)
+      ipcRenderer.on('dsh:event', handler)
+      return () => ipcRenderer.removeListener('dsh:event', handler)
     }
   }
 }

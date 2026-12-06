@@ -13,6 +13,7 @@ import { EditsPanel } from './EditsPanel'
 import { SaveWorkspaceDialog } from './SaveWorkspaceDialog'
 import { LoadWorkspaceDialog } from './LoadWorkspaceDialog'
 import { cn } from '../../lib/utils'
+import { isElectronApp } from '../../lib/platform'
 
 interface WorkspaceListItem {
   name: string
@@ -156,24 +157,28 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
   }, [onFoldersChange])
 
   return (
-    <div className="h-full flex flex-col bg-muted/20 overflow-hidden">
+    <div className="h-full flex flex-col bg-muted/25 overflow-hidden select-none">
       {/* Header */}
-      <div className="flex items-center justify-between px-3 py-2 border-b border-border">
-        <div className="flex items-center gap-3">
+      <div className="flex items-center justify-between px-2.5 py-2 border-b border-border/80">
+        <div className="inline-flex items-center p-0.5 rounded-lg bg-muted/80 border border-border/60">
           <button
             onClick={() => onToggleShowEdits(false)}
             className={cn(
-              "text-xs font-semibold uppercase tracking-wide transition-colors",
-              !showEdits ? "text-foreground" : "text-muted-foreground/60 hover:text-muted-foreground"
+              'px-2.5 py-1 text-[11px] font-medium rounded-md transition-all',
+              !showEdits
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
             )}
           >
-            Workspace
+            Files
           </button>
           <button
             onClick={() => onToggleShowEdits(true)}
             className={cn(
-              "text-xs font-semibold uppercase tracking-wide transition-colors",
-              showEdits ? "text-foreground" : "text-muted-foreground/60 hover:text-muted-foreground"
+              'px-2.5 py-1 text-[11px] font-medium rounded-md transition-all',
+              showEdits
+                ? 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
             )}
           >
             Edits
@@ -182,31 +187,31 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
         <div className="flex items-center gap-0.5">
           <button
             onClick={() => setShowSaveDialog(true)}
-            className="p-1 hover:bg-accent rounded disabled:opacity-50"
+            className="p-1.5 hover:bg-accent rounded-md disabled:opacity-40 text-muted-foreground hover:text-foreground transition-colors"
             title="Save workspace"
             disabled={folders.length === 0}
           >
-            <Save className="w-3.5 h-3.5 text-muted-foreground hover:text-foreground" />
+            <Save className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => setShowLoadDialog(true)}
-            className="p-1 hover:bg-accent rounded"
+            className="p-1.5 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground transition-colors"
             title="Load workspace"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-muted-foreground hover:text-foreground" />
+            <FolderOpen className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={handleAddFolder}
-            className="p-1 hover:bg-accent rounded"
+            className="p-1.5 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground transition-colors"
             title="Add folder"
           >
-            <FolderPlus className="w-3.5 h-3.5 text-muted-foreground hover:text-foreground" />
+            <FolderPlus className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
       {/* Content area */}
-      <div className="flex-1 overflow-auto widget-scroll p-1">
+      <div className="flex-1 overflow-auto widget-scroll p-1.5">
         {showEdits ? (
           <EditsPanel
             folders={folders}
@@ -221,12 +226,22 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
               <p className="text-sm text-muted-foreground mb-3">
                 No folders open
               </p>
-              <button
-                onClick={handleAddFolder}
-                className="px-3 py-1.5 text-sm bg-primary text-primary-foreground rounded hover:bg-primary/90"
-              >
-                Add Folder
-              </button>
+              <div className="flex flex-col gap-2 w-full max-w-[180px]">
+                <button
+                  onClick={handleAddFolder}
+                  className="px-3 py-1.5 text-xs font-medium bg-primary text-primary-foreground rounded-md hover:bg-primary/90 transition-colors"
+                >
+                  Add Folder
+                </button>
+                {!isElectronApp() && (
+                  <button
+                    onClick={() => onAddFolder('/workspace')}
+                    className="px-3 py-1.5 text-xs font-medium border border-border bg-background text-foreground rounded-md hover:bg-accent transition-colors"
+                  >
+                    Open Browser Workspace
+                  </button>
+                )}
+              </div>
             </div>
 
             {isLoadingRecent ? (

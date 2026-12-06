@@ -1,21 +1,22 @@
 /**
  * Layout mode hook for responsive horizontal/vertical switching.
  *
- * When the window aspect ratio is portrait (width < height), the app switches
- * from a column-based layout (side panels) to a row-based layout (top/bottom
- * panels). This happens automatically when users snap the editor to half-screen.
+ * Uses the standard side-by-side column layout whenever the viewport is wide
+ * enough (>= 720px), and switches to a stacked vertical layout on narrow screens.
  */
 
 import { useState, useEffect } from 'react'
 
+const VERTICAL_BREAKPOINT = 720
+
 export function useLayoutMode() {
   const [isVertical, setIsVertical] = useState(
-    () => window.innerWidth < window.innerHeight
+    () => window.innerWidth < VERTICAL_BREAKPOINT
   )
 
   useEffect(() => {
     const handleResize = () => {
-      setIsVertical(window.innerWidth < window.innerHeight)
+      setIsVertical(window.innerWidth < VERTICAL_BREAKPOINT)
     }
 
     window.addEventListener('resize', handleResize)

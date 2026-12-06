@@ -3,6 +3,7 @@ import MarkdownIt from 'markdown-it'
 import { schema } from './schema'
 import { Mark, Node } from 'prosemirror-model'
 import { serializeImageBlock } from '../lib/imageBlock'
+import { CommentThread, serializeCommentEntries } from '../lib/comments'
 
 // Extended type to access internal 'out' property for table cell serialization
 interface MarkdownSerializerStateWithOut extends MarkdownSerializerState {
@@ -250,8 +251,53 @@ export const markdownSerializer = new MarkdownSerializer({
     close: '~~',
     mixable: true,
     expelEnclosingWhitespace: true
+  },
+  // Comment marks are injected via serializeMarkdownWithComments(); base serializer leaves them transparent.
+  comment: {
+    open: '',
+    close: '',
+    mixable: true,
+    expelEnclosingWhitespace: false
   }
 })
+
+/**
+ * Serializes a ProseMirror document directly to Markdown with inline
+ * `<!-- COMMENT: [...] -->...<!-- /COMMENT -->` markers emitted at the exact
+ * mark boundaries (zero offset drift across headings, lists, links, or tables).
+ */
+export function serializeMarkdownWithComments(
+  doc: Node,
+  threads: Map<string, CommentThread>
+): string {
+  if (threads.size === 0) {
+    return markdownSerializer.serialize(doc)
+  }
+
+  const serializer = new MarkdownSerializer(markdownSerializer.nodes, {
+    ...markdownSerializer.marks,
+    comment: {
+      open(_state, mark: Mark) {
+        const commentId = mark.attrs.commentId as string | undefined
+        if (!commentId) return ''
+        const thread = threads.get(commentId)
+        if (!thread || thread.entries.length === 0) return ''
+        return `<!-- COMMENT: ${serializeCommentEntries(thread.entries)} -->`
+      },
+      close(_state, mark: Mark) {
+        const commentId = mark.attrs.commentId as string | undefined
+        if (!commentId) return ''
+        const thread = threads.get(commentId)
+        if (!thread || thread.entries.length === 0) return ''
+        return '<!-- /COMMENT -->'
+      },
+      mixable: true,
+      expelEnclosingWhitespace: false
+    }
+  })
+
+  return serializer.serialize(doc)
+}
 
 function backticksFor(node: Node, side: number) {
   const ticks = /`+/g

@@ -3,13 +3,14 @@ import path from 'path'
 import fs from 'fs/promises'
 import { existsSync } from 'fs'
 import { createMenu } from './menu'
-import { setupFileWatcher, stopFileWatcher, markInternalSave } from './fileWatcher'
+import { setupFileWatcher, stopFileWatcher, unwatchFile, markInternalSave } from './fileWatcher'
 import { setupGitHandlers } from './git'
 import { setupAiHandlers } from './ai'
 import { setupFileExplorerHandlers } from './fileExplorer'
 import { setupDirectoryWatcherHandlers, stopDirectoryWatcher } from './directoryWatcher'
 import { setupTerminalHandlers, destroyAllTerminals } from './terminal'
 import { setupConverterHandlers } from './converter'
+import { setupDshHandlers, shutdownDsh } from './dsh'
 import { initLogger, captureProcessErrors, setupLoggerHandlers, closeLogger } from './logger'
 import Store from 'electron-store'
 
@@ -110,10 +111,10 @@ function createWindow() {
     }
   })
 
-  // Kill PTYs before the window is destroyed so their callbacks
-  // don't try to send to a dead webContents
+  // Kill PTYs and DSH ACP subprocess before window destruction
   mainWindow.on('close', () => {
     destroyAllTerminals()
+    void shutdownDsh()
   })
 
   mainWindow.on('closed', () => {
@@ -232,9 +233,10 @@ async function openFile(filePath: string) {
       // Read text files as utf-8
       const content = await fs.readFile(filePath, 'utf-8')
       mainWindow.webContents.send('file:opened', { content, filePath })
-      // Only watch text files for external changes
-      setupFileWatcher(filePath, mainWindow)
     }
+
+    // Watch all open files (text & binary) for real-time external updates
+    setupFileWatcher(filePath, mainWindow)
 
     addToRecentFiles(filePath)
   } catch (error) {
@@ -304,18 +306,35 @@ function addToRecentFiles(filePath: string) {
 }
 
 // IPC Handlers
-ipcMain.handle('file:save', async (_, content: string) => {
-  if (!currentFilePath) return { success: false, error: 'No file path' }
+ipcMain.handle('file:save', async (_, content: string, targetPath?: string) => {
+  const fileToSave = targetPath || currentFilePath
+  if (!fileToSave) return { success: false, error: 'No file path' }
 
   try {
-    markInternalSave()
-    stopFileWatcher()
-    await fs.writeFile(currentFilePath, content, 'utf-8')
-    setupFileWatcher(currentFilePath, mainWindow!)
-    return { success: true, filePath: currentFilePath }
+    markInternalSave(fileToSave)
+    await fs.writeFile(fileToSave, content, 'utf-8')
+    currentFilePath = fileToSave
+    if (mainWindow) {
+      setupFileWatcher(fileToSave, mainWindow)
+    }
+    return { success: true, filePath: fileToSave }
   } catch (error) {
     return { success: false, error: String(error) }
   }
+})
+
+ipcMain.handle('file:watch', (_, filePath: string) => {
+  if (mainWindow && filePath) {
+    setupFileWatcher(filePath, mainWindow)
+  }
+  return { success: true }
+})
+
+ipcMain.handle('file:unwatch', (_, filePath: string) => {
+  if (filePath) {
+    unwatchFile(filePath)
+  }
+  return { success: true }
 })
 
 ipcMain.handle('file:open', async () => {
@@ -338,6 +357,7 @@ ipcMain.handle('file:saveAs', async (_, content: string) => {
   }
 
   try {
+    markInternalSave(result.filePath)
     await fs.writeFile(result.filePath, content, 'utf-8')
     currentFilePath = result.filePath
     mainWindow.setTitle(`Markus - ${path.basename(result.filePath)}`)
@@ -356,6 +376,24 @@ ipcMain.handle('file:readBinary', async (_, filePath: string) => {
   try {
     const data = await fs.readFile(filePath)
     return { success: true, data: data.toString('base64') }
+  } catch (error) {
+    return { success: false, error: String(error) }
+  }
+})
+
+// Save a base64-encoded binary file (e.g. after editing embedded image metadata)
+ipcMain.handle('file:saveBinary', async (_, base64Data: string, targetPath?: string) => {
+  const fileToSave = targetPath || currentFilePath
+  if (!fileToSave) return { success: false, error: 'No file path' }
+
+  try {
+    markInternalSave(fileToSave)
+    await fs.writeFile(fileToSave, Buffer.from(base64Data, 'base64'))
+    currentFilePath = fileToSave
+    if (mainWindow) {
+      setupFileWatcher(fileToSave, mainWindow)
+    }
+    return { success: true, filePath: fileToSave }
   } catch (error) {
     return { success: false, error: String(error) }
   }
@@ -384,6 +422,9 @@ setupGitHandlers(ipcMain, () => currentFilePath)
 
 // Set up AI merge handlers
 setupAiHandlers(ipcMain, store)
+
+// Set up DeepSeek Harness (DSH) ACP Collaborator handlers
+setupDshHandlers(ipcMain, () => mainWindow, store)
 
 // Set up file explorer handlers
 setupFileExplorerHandlers(ipcMain, () => mainWindow)
@@ -529,6 +570,7 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', async () => {
   destroyAllTerminals()
+  await shutdownDsh()
   stopFileWatcher()
   stopDirectoryWatcher()
   closeLogger()

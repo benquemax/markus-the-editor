@@ -1,29 +1,55 @@
+/**
+ * Markus Root Application Component
+ *
+ * Orchestrates multi-tab editing, workspace folder management, split Markdown
+ * source view, Git conflict resolution, keyboard shortcuts, command palette,
+ * settings, and platform-aware features across both Electron desktop builds
+ * and standard web browsers.
+ */
+
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { RefreshCw } from 'lucide-react'
 import { StatusBar } from './components/StatusBar'
 import { CommandPalette } from './components/CommandPalette'
 import { GitPanel } from './components/GitPanel'
-import { CodeEditor } from './components/FileViewer/CodeEditor'
 import { ConflictBanner } from './components/ConflictBanner'
 import { ConflictResolver } from './components/ConflictResolver'
 import { Workspace, FolderEntry } from './components/Workspace'
-import { TabBar, Tab, createUntitledTab, createFileTab, createBinaryFileTab } from './components/TabBar'
+import { TabBar, Tab, ThemeMode, createUntitledTab, createFileTab, createBinaryFileTab } from './components/TabBar'
 import { FileViewer, FileViewerHandle } from './components/FileViewer'
-import { AgentWidget } from './components/Markus'
+import { CollaboratorPanel } from './components/Collaborator'
 import { QuakeTerminal } from './components/Terminal'
 import { SettingsView } from './components/SettingsView/SettingsView'
+import { WebDialog } from './components/WebDialog'
 import { FileConflict, parseConflicts } from './lib/conflictParser'
-import { getFileType, isSupportedFile } from './lib/fileTypes'
+import { getFileType, isBinaryFile, isSupportedFile } from './lib/fileTypes'
+import { extractComments } from './lib/comments'
+import { onCommentToCollaborator, onSelectionToCollaborator } from './lib/collaboratorBridge'
+import type { DocumentCommentInput } from './lib/dshTypes'
 import { UrlInputDialog } from './components/UrlInputDialog'
 import { extractDroppedUrl } from './lib/urlUtils'
 import { cn } from './lib/utils'
 import { useLayoutMode } from './lib/useLayoutMode'
 import { useCommentAuthor } from './lib/useCommentAuthor'
-import { onCommentToAgent } from './lib/commentAgentBridge'
+import { isElectronApp } from './lib/platform'
+import { setWebActiveFilePath } from './lib/webBridge'
 
-type Theme = 'light' | 'dark' | 'system'
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => {
+      const result = String(reader.result || '')
+      resolve(result.includes(',') ? result.split(',')[1] : result)
+    }
+    reader.onerror = reject
+    reader.readAsDataURL(file)
+  })
+}
 
 function App() {
-  // Tabs state - replaces single content/filePath
+  const isElectron = isElectronApp()
+
+  // Tabs state
   const [tabs, setTabs] = useState<Tab[]>(() => [createUntitledTab([])])
   const [activeTabId, setActiveTabId] = useState<string | null>(() => tabs[0]?.id || null)
 
@@ -35,8 +61,7 @@ function App() {
 
   const [wordCount, setWordCount] = useState(0)
   const [charCount, setCharCount] = useState(0)
-  const [theme, setTheme] = useState<Theme>('system')
-  const [showSplitView, setShowSplitView] = useState(false)
+  const [theme, setTheme] = useState<ThemeMode>('system')
   const [showEdits, setShowEdits] = useState(false)
   const [showCommandPalette, setShowCommandPalette] = useState(false)
   const [showGitPanel, setShowGitPanel] = useState(false)
@@ -44,43 +69,50 @@ function App() {
   const [behindCount, setBehindCount] = useState(0)
   const [isPulling, setIsPulling] = useState(false)
   const [activeConflict, setActiveConflict] = useState<FileConflict | null>(null)
-  // Default to visible — panels should only be hidden when launched with a file
-  // (see the launchedWithFile check in loadState below)
+  // Default to visible — panels are only hidden when launched directly with a file
   const [showWorkspace, setShowWorkspace] = useState(true)
   const [folders, setFolders] = useState<FolderEntry[]>([])
-  const [workspaceWidth, setWorkspaceWidth] = useState(280)
+  const [workspaceWidth, setWorkspaceWidth] = useState(268)
   const [isResizing, setIsResizing] = useState(false)
-  // Default to visible — same rationale as showWorkspace above
-  const [showAgent, setShowAgent] = useState(true)
+  const [showCollaborator, setShowCollaborator] = useState(true)
+  const [collaboratorWidth, setCollaboratorWidth] = useState(340)
+  const [collaboratorHeight, setCollaboratorHeight] = useState(260)
+  const [isResizingCollaborator, setIsResizingCollaborator] = useState(false)
+  // Shared right-side Canvas sidepanel width as a percentage (20–75%) of the document container
+  const [canvasPanelPercent, setCanvasPanelPercent] = useState(45)
   const [showSettings, setShowSettings] = useState(false)
   const [showUrlImport, setShowUrlImport] = useState(false)
   const [showTerminal, setShowTerminal] = useState(false)
-  // Default to 50% of viewport height
   const [terminalHeight, setTerminalHeight] = useState(() => Math.floor(window.innerHeight * 0.5))
-  // 0 = fully transparent, 100 = fully opaque. Default 75 (25% transparent)
   const [terminalOpacity, setTerminalOpacity] = useState(75)
-  const [agentWidth, setAgentWidth] = useState(() =>
-    Math.floor(window.innerWidth * 0.25)
-  )
-  const [isResizingAgent, setIsResizingAgent] = useState(false)
   const [workspaceHeight, setWorkspaceHeight] = useState(200)
-  const [agentHeight, setAgentHeight] = useState(() =>
-    Math.floor(window.innerHeight * 0.25)
-  )
+  // Prevents persistence effects from overwriting stored settings with initial defaults before loadState completes
+  const [stateLoaded, setStateLoaded] = useState(false)
+  // Pending external disk content for tabs that have unsaved local edits
+  const [externalConflicts, setExternalConflicts] = useState<Record<string, string>>({})
+  // Transient status notice shown briefly when a file live-reloads from disk
+  const [liveSyncNotice, setLiveSyncNotice] = useState<string | null>(null)
+  const liveSyncTimerRef = useRef<ReturnType<typeof setTimeout>>()
+
   const { isVertical } = useLayoutMode()
   const { author: commentAuthor } = useCommentAuthor()
   const editorRef = useRef<FileViewerHandle>(null)
   const activeTabIdRef = useRef(activeTabId)
   activeTabIdRef.current = activeTabId
+  const tabsRef = useRef(tabs)
+  tabsRef.current = tabs
 
-  // Timer for debounced code editor → ProseMirror sync in split view
-  const splitSyncTimerRef = useRef<ReturnType<typeof setTimeout>>()
+  const flashLiveSyncNotice = useCallback((label = 'Updated from disk') => {
+    setLiveSyncNotice(label)
+    if (liveSyncTimerRef.current) clearTimeout(liveSyncTimerRef.current)
+    liveSyncTimerRef.current = setTimeout(() => setLiveSyncNotice(null), 2500)
+  }, [])
 
   // Per-mode dimension helpers — vertical uses height, horizontal uses width
   const workspaceDimension = isVertical ? workspaceHeight : workspaceWidth
   const setWorkspaceDimension = isVertical ? setWorkspaceHeight : setWorkspaceWidth
-  const agentDimension = isVertical ? agentHeight : agentWidth
-  const setAgentDimension = isVertical ? setAgentHeight : setAgentWidth
+  const collaboratorDimension = isVertical ? collaboratorHeight : collaboratorWidth
+  const setCollaboratorDimension = isVertical ? setCollaboratorHeight : setCollaboratorWidth
 
   // Update tab content helper
   const updateTabContent = useCallback((tabId: string, newContent: string, markDirty = true) => {
@@ -91,18 +123,33 @@ function App() {
     ))
   }, [])
 
-  // Mark tab as saved
-  // contentThatWasSaved should be passed to ensure savedContent matches what was written to disk
-  const markTabSaved = useCallback((tabId: string, contentThatWasSaved?: string, newFilePath?: string) => {
+  // Update binary tab data (e.g. edited embedded image metadata)
+  const updateTabBinaryData = useCallback((tabId: string, newBinaryData: string, markDirty = true) => {
+    setTabs(prev => prev.map(tab =>
+      tab.id === tabId
+        ? {
+            ...tab,
+            binaryData: newBinaryData,
+            isDirty: markDirty ? newBinaryData !== (tab.savedBinaryData ?? '') : tab.isDirty
+          }
+        : tab
+    ))
+  }, [])
+
+  // Mark tab as saved (supports both text and binary tabs)
+  const markTabSaved = useCallback((tabId: string, contentThatWasSaved?: string, newFilePath?: string, savedBinary?: string) => {
     setTabs(prev => prev.map(tab => {
       if (tab.id !== tabId) return tab
 
-      // Use the content that was actually saved, or fall back to tab.content
-      const savedContent = contentThatWasSaved ?? tab.content
+      const isBinary = savedBinary !== undefined || (tab.binaryData !== undefined && isBinaryFile(tab.fileType))
+      const savedContent = isBinary ? tab.savedContent : (contentThatWasSaved ?? tab.content)
+      const nextBinary = isBinary ? (savedBinary ?? tab.binaryData) : tab.binaryData
       const updatedTab: Tab = {
         ...tab,
-        content: savedContent,  // Sync content with what was saved
+        content: isBinary ? tab.content : savedContent,
         savedContent,
+        binaryData: nextBinary,
+        savedBinaryData: isBinary ? nextBinary : tab.savedBinaryData,
         isDirty: false
       }
 
@@ -115,7 +162,6 @@ function App() {
       return updatedTab
     }))
 
-    // Update activeTabId if it changed
     if (newFilePath && tabId !== newFilePath) {
       setActiveTabId(newFilePath)
     }
@@ -131,52 +177,57 @@ function App() {
 
   // Open text file in new tab or switch to existing
   const openFileInTab = useCallback((openFilePath: string, fileContent: string) => {
-    // Check if file is already open
-    const existingTab = tabs.find(t => t.filePath === openFilePath)
-    if (existingTab) {
-      // Already the active tab — editor already has the content, no need
-      // to call setContent (which would reset all ProseMirror plugin states)
-      if (existingTab.id === activeTabIdRef.current) return
-
-      setActiveTabId(existingTab.id)
-      // Only set content for markdown files (ProseMirror needs this)
-      if (existingTab.fileType === 'markdown') {
-        editorRef.current?.setContent(existingTab.content)
+    void window.electron.file.watch(openFilePath)
+    setTabs(prev => {
+      const existingTab = prev.find(t => t.filePath === openFilePath)
+      if (existingTab) {
+        if (existingTab.id !== activeTabIdRef.current) {
+          setActiveTabId(existingTab.id)
+          if (existingTab.fileType === 'markdown') {
+            editorRef.current?.setContent(existingTab.content)
+          }
+        }
+        return prev
       }
-      return
-    }
 
-    // Create new tab for file
-    const newTab = createFileTab(openFilePath, fileContent)
-    setTabs(prev => [...prev, newTab])
-    setActiveTabId(newTab.id)
-    // Only set content for markdown files
-    if (newTab.fileType === 'markdown') {
-      editorRef.current?.setContent(fileContent)
-    }
-  }, [tabs])
+      const newTab = createFileTab(openFilePath, fileContent)
+      setActiveTabId(newTab.id)
+      if (newTab.fileType === 'markdown') {
+        requestAnimationFrame(() => editorRef.current?.setContent(fileContent))
+      }
+
+      // Replace an untouched empty initial Untitled tab so the tab bar stays tidy
+      if (prev.length === 1 && !prev[0].filePath && !prev[0].isDirty && prev[0].content === '') {
+        return [newTab]
+      }
+      return [...prev, newTab]
+    })
+  }, [])
 
   // Open binary file in new tab or switch to existing
   const openBinaryFileInTab = useCallback((openFilePath: string, binaryData: string) => {
-    // Check if file is already open
-    const existingTab = tabs.find(t => t.filePath === openFilePath)
-    if (existingTab) {
-      setActiveTabId(existingTab.id)
-      return
-    }
+    void window.electron.file.watch(openFilePath)
+    setTabs(prev => {
+      const existingTab = prev.find(t => t.filePath === openFilePath)
+      if (existingTab) {
+        setActiveTabId(existingTab.id)
+        return prev
+      }
 
-    // Create new tab for binary file
-    const newTab = createBinaryFileTab(openFilePath, binaryData)
-    setTabs(prev => [...prev, newTab])
-    setActiveTabId(newTab.id)
-  }, [tabs])
+      const newTab = createBinaryFileTab(openFilePath, binaryData)
+      setActiveTabId(newTab.id)
+      if (prev.length === 1 && !prev[0].filePath && !prev[0].isDirty && prev[0].content === '') {
+        return [newTab]
+      }
+      return [...prev, newTab]
+    })
+  }, [])
 
   // Close tab
   const closeTab = useCallback(async (tabId: string) => {
     const tabToClose = tabs.find(t => t.id === tabId)
     if (!tabToClose) return
 
-    // Ask to save if dirty
     if (tabToClose.isDirty) {
       const result = await window.electron.dialog.showMessage({
         type: 'question',
@@ -185,11 +236,12 @@ function App() {
         buttons: ['Save', "Don't Save", 'Cancel']
       })
 
-      if (result.response === 2) return // Cancel
+      if (result.response === 2) return
       if (result.response === 0) {
-        // Save first
-        if (tabToClose.filePath) {
-          await window.electron.file.save(tabToClose.content)
+        if (tabToClose.binaryData !== undefined && isBinaryFile(tabToClose.fileType) && tabToClose.filePath) {
+          await window.electron.file.saveBinary(tabToClose.binaryData, tabToClose.filePath)
+        } else if (tabToClose.filePath) {
+          await window.electron.file.save(tabToClose.content, tabToClose.filePath)
         } else {
           const saveResult = await window.electron.file.saveAs(tabToClose.content)
           if (!saveResult.success) return
@@ -197,23 +249,30 @@ function App() {
       }
     }
 
-    // Remove tab
+    // Stop watching the closed file and clear any pending disk conflict banner
+    if (tabToClose.filePath) {
+      void window.electron.file.unwatch(tabToClose.filePath)
+      setExternalConflicts(prev => {
+        if (!(tabToClose.filePath! in prev)) return prev
+        const next = { ...prev }
+        delete next[tabToClose.filePath!]
+        return next
+      })
+    }
+
     setTabs(prev => {
       const remaining = prev.filter(t => t.id !== tabId)
 
-      // If closing active tab, switch to another
       if (tabId === activeTabId && remaining.length > 0) {
         const currentIndex = prev.findIndex(t => t.id === tabId)
         const newIndex = Math.min(currentIndex, remaining.length - 1)
         const nextTab = remaining[newIndex]
         setActiveTabId(nextTab.id)
-        // Only set content for markdown files
         if (nextTab.fileType === 'markdown') {
           editorRef.current?.setContent(nextTab.content)
         }
       }
 
-      // If no tabs left, create new untitled
       if (remaining.length === 0) {
         const newTab = createUntitledTab([])
         setActiveTabId(newTab.id)
@@ -230,17 +289,39 @@ function App() {
     const tab = tabs.find(t => t.id === tabId)
     if (tab) {
       setActiveTabId(tabId)
-      // Only set content for markdown files (ProseMirror needs this)
       if (tab.fileType === 'markdown') {
         editorRef.current?.setContent(tab.content)
       }
     }
   }, [tabs])
 
+  const activeFileType = activeTab?.fileType
+  const activeContent = activeTab?.content ?? ''
+
+  // Keep word & char counts accurate immediately when opening or switching markdown tabs
+  useEffect(() => {
+    if (activeFileType !== 'markdown') {
+      setWordCount(0)
+      setCharCount(0)
+      return
+    }
+    const stripped = activeContent.replace(/^---\n[\s\S]*?\n---\n?/, '').trim()
+    const words = stripped ? stripped.split(/\s+/).filter(Boolean).length : 0
+    setWordCount(words)
+    setCharCount(stripped.length)
+  }, [activeTabId, activeFileType, activeContent])
+
+  // Keep web bridge's active path synchronized with the focused tab
+  useEffect(() => {
+    if (!isElectron) {
+      setWebActiveFilePath(filePath)
+    }
+  }, [filePath, isElectron])
+
   // Apply theme
   useEffect(() => {
     const root = document.documentElement
-    const applyTheme = (t: Theme) => {
+    const applyTheme = (t: ThemeMode) => {
       if (t === 'system') {
         const isDarkMode = window.matchMedia('(prefers-color-scheme: dark)').matches
         root.classList.toggle('dark', isDarkMode)
@@ -259,8 +340,7 @@ function App() {
     }
   }, [theme])
 
-  // Forward renderer-side errors to the centralized log file so they
-  // show up alongside main process logs in the same session file
+  // Forward renderer-side errors to the centralized logger
   useEffect(() => {
     const handleError = (event: ErrorEvent) => {
       window.electron.logger.log('error', `[window.onerror] ${event.message} at ${event.filename}:${event.lineno}`)
@@ -280,104 +360,123 @@ function App() {
   // Load saved theme and workspace state
   useEffect(() => {
     const loadState = async () => {
-      // Check if the app was launched by opening a file (double-click, command-line).
-      // If so, skip restoring panel visibility — start with a clean editing view.
-      const launchedWithFile = await window.electron.store.get('_launchedWithFile')
+      const [
+        launchedWithFile,
+        savedTheme,
+        savedFolders,
+        savedWorkspaceWidth,
+        savedWorkspaceHeight,
+        savedCollaboratorWidth,
+        savedCollaboratorHeight,
+        savedSplitSourcePercent,
+        savedTerminalHeight,
+        savedTerminalOpacity
+      ] = await Promise.all([
+        window.electron.store.get('_launchedWithFile'),
+        window.electron.store.get('theme'),
+        window.electron.store.get('workspaceFolders'),
+        window.electron.store.get('workspaceWidth'),
+        window.electron.store.get('workspaceHeight'),
+        window.electron.store.get('collaboratorWidth'),
+        window.electron.store.get('collaboratorHeight'),
+        window.electron.store.get('splitSourcePercent'),
+        window.electron.store.get('terminalHeight'),
+        window.electron.store.get('terminalOpacity')
+      ])
 
-      window.electron.store.get('theme').then((savedTheme: unknown) => {
-        if (savedTheme) setTheme(savedTheme as Theme)
-      })
-
-      // When launched by opening a file (double-click, CLI), hide panels for
-      // a clean editing view.  Normal launch keeps the useState defaults (true).
+      if (savedTheme) setTheme(savedTheme as ThemeMode)
       if (launchedWithFile) {
         setShowWorkspace(false)
-        setShowAgent(false)
+        setShowCollaborator(false)
       }
-
-      window.electron.store.get('workspaceFolders').then((saved: unknown) => {
-        if (saved && Array.isArray(saved)) {
-          setFolders(saved as FolderEntry[])
+      if (savedFolders && Array.isArray(savedFolders)) {
+        const loaded = savedFolders as FolderEntry[]
+        setFolders(loaded)
+        // In web mode, auto-open Welcome.md from the virtual workspace so
+        // the browser UI starts with a rich, editable sample document
+        if (!isElectron && loaded.some(f => f.path === '/workspace')) {
+          window.electron.file.openPath('/workspace/Welcome.md')
         }
-      })
-      window.electron.store.get('workspaceWidth').then((saved: unknown) => {
-        if (typeof saved === 'number') setWorkspaceWidth(saved)
-      })
-      window.electron.store.get('workspaceHeight').then((saved: unknown) => {
-        if (typeof saved === 'number') setWorkspaceHeight(saved)
-      })
-      window.electron.store.get('agentWidth').then((saved: unknown) => {
-        if (typeof saved === 'number') setAgentWidth(saved)
-      })
-      window.electron.store.get('agentHeight').then((saved: unknown) => {
-        if (typeof saved === 'number') setAgentHeight(saved)
-      })
-      window.electron.store.get('terminalHeight').then((saved: unknown) => {
-        if (typeof saved === 'number') setTerminalHeight(saved)
-      })
-      window.electron.store.get('terminalOpacity').then((saved: unknown) => {
-        if (typeof saved === 'number') setTerminalOpacity(saved)
-      })
+      }
+      if (typeof savedWorkspaceWidth === 'number') setWorkspaceWidth(savedWorkspaceWidth)
+      if (typeof savedWorkspaceHeight === 'number') setWorkspaceHeight(savedWorkspaceHeight)
+      if (typeof savedCollaboratorWidth === 'number') setCollaboratorWidth(savedCollaboratorWidth)
+      if (typeof savedCollaboratorHeight === 'number') setCollaboratorHeight(savedCollaboratorHeight)
+      if (typeof savedSplitSourcePercent === 'number') {
+        setCanvasPanelPercent(Math.max(20, Math.min(75, savedSplitSourcePercent)))
+      }
+      if (typeof savedTerminalHeight === 'number') setTerminalHeight(savedTerminalHeight)
+      if (typeof savedTerminalOpacity === 'number') setTerminalOpacity(savedTerminalOpacity)
+
+      setStateLoaded(true)
     }
     loadState()
-  }, [])
+  }, [isElectron])
 
-  // Save theme when changed
+  // Persist user preferences only after initial state has finished loading
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('theme', theme)
-  }, [theme])
+  }, [theme, stateLoaded])
 
-  // Save workspace state when changed
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('showWorkspace', showWorkspace)
-  }, [showWorkspace])
-
-  // Save agent panel state when changed
-  useEffect(() => {
-    window.electron.store.set('showAgent', showAgent)
-  }, [showAgent])
+  }, [showWorkspace, stateLoaded])
 
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('workspaceFolders', folders)
-  }, [folders])
+  }, [folders, stateLoaded])
 
-  // Save panel dimensions when changed
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('workspaceWidth', workspaceWidth)
-  }, [workspaceWidth])
+  }, [workspaceWidth, stateLoaded])
 
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('workspaceHeight', workspaceHeight)
-  }, [workspaceHeight])
+  }, [workspaceHeight, stateLoaded])
 
   useEffect(() => {
-    window.electron.store.set('agentWidth', agentWidth)
-  }, [agentWidth])
+    if (!stateLoaded) return
+    window.electron.store.set('collaboratorWidth', collaboratorWidth)
+  }, [collaboratorWidth, stateLoaded])
 
   useEffect(() => {
-    window.electron.store.set('agentHeight', agentHeight)
-  }, [agentHeight])
+    if (!stateLoaded) return
+    window.electron.store.set('collaboratorHeight', collaboratorHeight)
+  }, [collaboratorHeight, stateLoaded])
 
   useEffect(() => {
+    if (!stateLoaded) return
+    window.electron.store.set('splitSourcePercent', canvasPanelPercent)
+  }, [canvasPanelPercent, stateLoaded])
+
+  useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('terminalHeight', terminalHeight)
-  }, [terminalHeight])
+  }, [terminalHeight, stateLoaded])
 
   useEffect(() => {
+    if (!stateLoaded) return
     window.electron.store.set('terminalOpacity', terminalOpacity)
-  }, [terminalOpacity])
+  }, [terminalOpacity, stateLoaded])
 
+  // Tracks folders the user explicitly removed via X so switching tabs inside
+  // them doesn't aggressively re-add a folder the user just dismissed
+  const dismissedFoldersRef = useRef<Set<string>>(new Set())
 
   /**
    * Adds a folder to the workspace, checking if it's inside a git repo.
-   * If it's inside a git repo, adds the git root instead.
    */
   const addFolderToWorkspace = useCallback(async (folderPath: string) => {
-    // Check if already open
+    dismissedFoldersRef.current.delete(folderPath)
     if (folders.some(f => f.path === folderPath)) {
       return
     }
 
-    // Adds the resolved path to the recent folders list in the store
     const trackRecentFolder = async (resolvedPath: string) => {
       const recent = ((await window.electron.store.get('recentFolders')) as string[] | null) ?? []
       const filtered = recent.filter(f => f !== resolvedPath)
@@ -385,69 +484,92 @@ function App() {
       window.electron.store.set('recentFolders', updated)
     }
 
-    // Check if it's a git repo
-    const isGitRepo = await window.electron.git.isRepoAtPath(folderPath)
-
-    if (isGitRepo) {
-      setFolders(prev => [...prev, { path: folderPath, isGitRepo: true }])
+    const repoAtPath = await window.electron.git.isRepoAtPath(folderPath)
+    if (repoAtPath) {
+      setFolders(prev => prev.some(f => f.path === folderPath) ? prev : [...prev, { path: folderPath, isGitRepo: true }])
       trackRecentFolder(folderPath)
       return
     }
 
-    // Check if it's inside a git repo
     const gitRootResult = await window.electron.explorer.getGitRoot(folderPath)
     if (gitRootResult.success && gitRootResult.gitRoot) {
-      // Check if git root is already open
-      if (!folders.some(f => f.path === gitRootResult.gitRoot)) {
-        setFolders(prev => [...prev, { path: gitRootResult.gitRoot!, isGitRepo: true }])
-        trackRecentFolder(gitRootResult.gitRoot)
-        return
-      }
+      dismissedFoldersRef.current.delete(gitRootResult.gitRoot)
+      setFolders(prev =>
+        prev.some(f => f.path === gitRootResult.gitRoot)
+          ? prev
+          : [...prev, { path: gitRootResult.gitRoot!, isGitRepo: true }]
+      )
+      trackRecentFolder(gitRootResult.gitRoot)
+      return
     }
 
-    // Add the folder as-is
-    setFolders(prev => [...prev, { path: folderPath, isGitRepo: false }])
+    setFolders(prev => prev.some(f => f.path === folderPath) ? prev : [...prev, { path: folderPath, isGitRepo: false }])
     trackRecentFolder(folderPath)
   }, [folders])
 
+  const handleFoldersChange = useCallback((nextFolders: FolderEntry[]) => {
+    setFolders(prev => {
+      const nextPaths = new Set(nextFolders.map(f => f.path))
+      for (const oldFolder of prev) {
+        if (!nextPaths.has(oldFolder.path)) {
+          dismissedFoldersRef.current.add(oldFolder.path)
+        }
+      }
+      for (const nextFolder of nextFolders) {
+        dismissedFoldersRef.current.delete(nextFolder.path)
+      }
+      return nextFolders
+    })
+  }, [])
+
   // Check if in git repo when file path changes and auto-add to workspace.
-  // If inside a git repo, adds the git root; otherwise adds the containing folder.
+  // Deliberately depends only on [filePath, isElectron] (NOT `folders`) so
+  // clicking X to remove a folder from the workspace never immediately re-adds it.
   useEffect(() => {
+    let cancelled = false
+
     if (filePath) {
-      window.electron.git.isRepo().then(setIsGitRepo)
+      window.electron.git.isRepo().then((repo: boolean) => {
+        if (!cancelled) setIsGitRepo(repo)
+      })
+
+      // Skip auto-adding synthetic browser picked paths
+      if (!isElectron && filePath.startsWith('/picked/')) return
+
+      const isDismissed = (dir: string) =>
+        Array.from(dismissedFoldersRef.current).some(d => dir === d || dir.startsWith(d + '/'))
 
       window.electron.explorer.getGitRoot(filePath).then((result: { success: boolean; gitRoot?: string | null }) => {
+        if (cancelled) return
         if (result.success && result.gitRoot) {
-          if (!folders.some(f => f.path === result.gitRoot)) {
-            setFolders(prev => [...prev, { path: result.gitRoot!, isGitRepo: true }])
-          }
+          const root = result.gitRoot
+          if (isDismissed(root)) return
+          setFolders(prev => prev.some(f => f.path === root) ? prev : [...prev, { path: root, isGitRepo: true }])
         } else {
-          // Not inside a git repo — add the containing folder, but only if
-          // it isn't already inside an existing workspace folder (e.g. an
-          // imported file landing in a subfolder of an open workspace)
           const parentDir = filePath.substring(0, filePath.lastIndexOf('/'))
-          const alreadyCovered = folders.some(f => parentDir.startsWith(f.path + '/') || parentDir === f.path)
-          if (parentDir && !alreadyCovered) {
-            setFolders(prev => [...prev, { path: parentDir, isGitRepo: false }])
-          }
+          if (!parentDir || isDismissed(parentDir)) return
+          setFolders(prev => {
+            const alreadyCovered = prev.some(f => parentDir.startsWith(f.path + '/') || parentDir === f.path)
+            return alreadyCovered ? prev : [...prev, { path: parentDir, isGitRepo: false }]
+          })
         }
       })
     } else {
       setIsGitRepo(false)
       setBehindCount(0)
     }
-  }, [filePath, folders])
 
-  /**
-   * Fetches from remote and updates behind count.
-   */
+    return () => {
+      cancelled = true
+    }
+  }, [filePath, isElectron])
+
   const checkForUpdates = useCallback(async () => {
     if (!isGitRepo || !filePath) return
 
     try {
       await window.electron.git.fetch()
       const status = await window.electron.git.status()
-      // Handle null response when no file is open
       if (status) {
         setBehindCount(status.behind)
       }
@@ -456,7 +578,6 @@ function App() {
     }
   }, [isGitRepo, filePath])
 
-  // Check for updates when file opens and periodically
   useEffect(() => {
     if (!isGitRepo || !filePath) return
 
@@ -465,9 +586,6 @@ function App() {
     return () => clearInterval(interval)
   }, [isGitRepo, filePath, checkForUpdates])
 
-  /**
-   * Handles pulling updates with conflict detection.
-   */
   const handlePull = useCallback(async () => {
     setIsPulling(true)
 
@@ -514,9 +632,6 @@ function App() {
     }
   }, [filePath, activeTabId, updateTabContent, markTabSaved])
 
-  /**
-   * Called when user finishes resolving conflicts.
-   */
   const handleConflictResolved = useCallback(async (resolvedContent: string) => {
     try {
       const result = await window.electron.git.writeResolution(resolvedContent)
@@ -556,9 +671,6 @@ function App() {
     }
   }, [activeTabId, updateTabContent, markTabSaved])
 
-  /**
-   * Called when user cancels conflict resolution.
-   */
   const handleConflictCancel = useCallback(async () => {
     const result = await window.electron.dialog.showMessage({
       type: 'question',
@@ -588,7 +700,7 @@ function App() {
     }
   }, [checkForUpdates, activeTabId, updateTabContent])
 
-  // Handle file operations from main process
+  // Handle file operations from main process / web bridge
   useEffect(() => {
     const unsubNew = window.electron.file.onNew(() => {
       createNewTab()
@@ -603,29 +715,87 @@ function App() {
     })
 
     const unsubRequestContent = window.electron.file.onRequestContent(async () => {
+      const currentTab = tabsRef.current.find(t => t.id === activeTabIdRef.current)
+      if (currentTab?.binaryData !== undefined && isBinaryFile(currentTab.fileType) && currentTab.filePath) {
+        const result = await window.electron.file.saveBinary(currentTab.binaryData, currentTab.filePath)
+        if (result.success) {
+          markTabSaved(currentTab.id, undefined, undefined, currentTab.binaryData)
+        }
+        return
+      }
       const currentContent = editorRef.current?.getContent() || content
-      const result = await window.electron.file.save(currentContent)
+      const result = await window.electron.file.save(currentContent, filePath ?? undefined)
       if (result.success && activeTabId) {
         markTabSaved(activeTabId, currentContent)
       }
     })
 
-    const unsubExternalChange = window.electron.file.onExternalChange(async (data: { content: string }) => {
-      const { content: externalContent } = data
-      const result = await window.electron.dialog.showMessage({
-        type: 'question',
-        title: 'File Changed',
-        message: 'The file has been modified externally. Do you want to reload it?',
-        buttons: ['Reload', 'Ignore']
-      })
+    const unsubExternalChange = window.electron.file.onExternalChange((event: {
+      filePath?: string
+      content?: string
+      data?: string
+      isBinary?: boolean
+    }) => {
+      const changedPath = event.filePath
+      const targetTab = changedPath
+        ? tabsRef.current.find(t => t.filePath === changedPath)
+        : tabsRef.current.find(t => t.id === activeTabIdRef.current)
 
-      if (result.response === 0 && activeTabId) {
-        updateTabContent(activeTabId, externalContent, false)
-        // Only set content for markdown files
-        if (activeTab?.fileType === 'markdown') {
-          editorRef.current?.setContent(externalContent)
+      if (!targetTab) return
+
+      // Live-update binary files (images/videos) immediately when clean
+      if (event.isBinary && event.data !== undefined) {
+        if (!targetTab.isDirty || event.data === targetTab.binaryData) {
+          setTabs(prev => prev.map(tab =>
+            tab.id === targetTab.id
+              ? { ...tab, binaryData: event.data, savedBinaryData: event.data, isDirty: false }
+              : tab
+          ))
+          if (targetTab.id === activeTabIdRef.current) {
+            flashLiveSyncNotice()
+          }
         }
-        markTabSaved(activeTabId, externalContent)
+        return
+      }
+
+      const externalContent = event.content
+      if (externalContent === undefined) return
+
+      // Ignore no-op updates where disk already matches editor content
+      if (externalContent === targetTab.content) {
+        setTabs(prev => prev.map(tab =>
+          tab.id === targetTab.id ? { ...tab, savedContent: externalContent, isDirty: false } : tab
+        ))
+        if (targetTab.filePath) {
+          setExternalConflicts(prev => {
+            if (!(targetTab.filePath! in prev)) return prev
+            const next = { ...prev }
+            delete next[targetTab.filePath!]
+            return next
+          })
+        }
+        return
+      }
+
+      // If the tab has no unsaved local edits, silently reload in real time
+      if (!targetTab.isDirty) {
+        setTabs(prev => prev.map(tab =>
+          tab.id === targetTab.id
+            ? { ...tab, content: externalContent, savedContent: externalContent, isDirty: false }
+            : tab
+        ))
+        if (targetTab.id === activeTabIdRef.current) {
+          if (targetTab.fileType === 'markdown') {
+            editorRef.current?.setContent(externalContent, { preserveScroll: true })
+          }
+          flashLiveSyncNotice()
+        }
+        return
+      }
+
+      // Tab has unsaved local edits: queue a non-blocking banner instead of overwriting user typing
+      if (targetTab.filePath) {
+        setExternalConflicts(prev => ({ ...prev, [targetTab.filePath!]: externalContent }))
       }
     })
 
@@ -636,17 +806,13 @@ function App() {
       unsubRequestContent()
       unsubExternalChange()
     }
-  }, [content, activeTabId, activeTab?.fileType, createNewTab, openFileInTab, openBinaryFileInTab, updateTabContent, markTabSaved])
+  }, [content, filePath, activeTabId, createNewTab, openFileInTab, openBinaryFileInTab, markTabSaved, flashLiveSyncNotice])
 
-  // Handle import: triggered from menu, delegates to main process
   const handleImport = useCallback(async () => {
     await window.electron.converter.importWithDialog()
   }, [])
 
-  // Import a URL as markdown, showing a loading tab while fetching.
-  // Used by both the menu dialog and the editor drop handler.
   const importUrlToTab = useCallback(async (url: string) => {
-    // Open a loading placeholder tab immediately so the user sees feedback
     const tabId = `url-import-${Date.now()}`
     const loadingTab: Tab = {
       id: tabId,
@@ -662,7 +828,6 @@ function App() {
 
     const result = await window.electron.converter.importUrl(url)
     if (result.success && result.markdown) {
-      // Replace loading tab content with the imported markdown
       setTabs(prev => prev.map(t => t.id === tabId ? {
         ...t,
         title: result.title || 'Imported Page',
@@ -670,18 +835,15 @@ function App() {
         isDirty: true
       } : t))
     } else {
-      // Remove the loading tab on failure (error dialog shown by main process)
       setTabs(prev => prev.filter(t => t.id !== tabId))
     }
   }, [])
 
-  // Handle URL import from menu dialog
   const handleImportUrl = useCallback(async (url: string) => {
     setShowUrlImport(false)
     await importUrlToTab(url)
   }, [importUrlToTab])
 
-  // Handle export: gets current content and sends to main process
   const handleExport = useCallback(async (format: 'docx' | 'odt' | 'html') => {
     const currentContent = editorRef.current?.getContent() || content
     await window.electron.converter.exportFile(currentContent, format)
@@ -690,10 +852,9 @@ function App() {
   // Handle menu events
   useEffect(() => {
     const unsubTheme = window.electron.menu.onToggleTheme(setTheme)
-    const unsubSplit = window.electron.menu.onToggleSplitView(() => setShowSplitView(v => !v))
+    const unsubSplit = window.electron.menu.onToggleSplitView(() => editorRef.current?.toggleSource())
     const unsubPalette = window.electron.menu.onOpenCommandPalette(() => setShowCommandPalette(true))
     const unsubExplorer = window.electron.menu.onToggleWorkspace(() => setShowWorkspace(v => !v))
-    const unsubMarkus = window.electron.markus.onToggleAgent(() => setShowAgent(v => !v))
     const unsubOpenFolder = window.electron.explorer.onOpenFolder((data: { path: string }) => {
       addFolderToWorkspace(data.path)
       setShowWorkspace(true)
@@ -711,8 +872,10 @@ function App() {
     const unsubToggleTerminal = window.electron.menu.onToggleTerminal(() => {
       setShowTerminal(v => !v)
     })
+    const unsubToggleCollaborator = window.electron.menu.onToggleCollaborator(() => {
+      setShowCollaborator(v => !v)
+    })
 
-    // Import/export menu events
     const unsubImport = window.electron.converter.onImport(handleImport)
     const unsubImportUrl = window.electron.converter.onImportUrl(() => setShowUrlImport(true))
     const unsubExportDocx = window.electron.converter.onExportDocx(() => handleExport('docx'))
@@ -724,13 +887,13 @@ function App() {
       unsubSplit()
       unsubPalette()
       unsubExplorer()
-      unsubMarkus()
       unsubOpenFolder()
       unsubAddComment()
       unsubToggleComments()
       unsubShowEdits()
       unsubOpenSettings()
       unsubToggleTerminal()
+      unsubToggleCollaborator()
       unsubImport()
       unsubImportUrl()
       unsubExportDocx()
@@ -739,14 +902,6 @@ function App() {
     }
   }, [addFolderToWorkspace, handleImport, handleImportUrl, handleExport])
 
-  // Auto-open agent panel when @markus is mentioned in a comment
-  useEffect(() => {
-    return onCommentToAgent(() => {
-      setShowAgent(true)
-    })
-  }, [])
-
-  // Handle Save As
   const handleSaveAs = useCallback(async () => {
     const currentContent = editorRef.current?.getContent() || content
     const result = await window.electron.file.saveAs(currentContent)
@@ -755,92 +910,169 @@ function App() {
     }
   }, [content, activeTabId, markTabSaved])
 
-  // Handle opening folder from workspace
   const handleOpenFolder = useCallback(async () => {
     const result = await window.electron.explorer.openFolder()
     if (result.success && result.path) {
       addFolderToWorkspace(result.path)
+      setShowWorkspace(true)
     }
   }, [addFolderToWorkspace])
 
-  // Handle keyboard shortcuts
+  const handleSave = useCallback(async () => {
+    if (activeTab?.binaryData !== undefined && isBinaryFile(activeTab.fileType) && filePath && activeTabId) {
+      const result = await window.electron.file.saveBinary(activeTab.binaryData, filePath)
+      if (result.success) {
+        markTabSaved(activeTabId, undefined, undefined, activeTab.binaryData)
+      }
+      return
+    }
+
+    const currentContent = editorRef.current?.getContent() || content
+    if (filePath) {
+      const result = await window.electron.file.save(currentContent, filePath)
+      if (result.success && activeTabId) {
+        markTabSaved(activeTabId, currentContent)
+        setExternalConflicts(prev => {
+          if (!(filePath in prev)) return prev
+          const next = { ...prev }
+          delete next[filePath]
+          return next
+        })
+      }
+    } else {
+      const result = await window.electron.file.saveAs(currentContent)
+      if (result.success && result.filePath && activeTabId) {
+        markTabSaved(activeTabId, currentContent, result.filePath)
+        void window.electron.file.watch(result.filePath)
+      }
+    }
+  }, [activeTab, content, filePath, activeTabId, markTabSaved])
+
+  const handleLoadExternalVersion = useCallback(() => {
+    if (!filePath || !activeTabId) return
+    const diskContent = externalConflicts[filePath]
+    if (diskContent === undefined) return
+
+    setTabs(prev => prev.map(tab =>
+      tab.id === activeTabId
+        ? { ...tab, content: diskContent, savedContent: diskContent, isDirty: false }
+        : tab
+    ))
+    if (activeTab?.fileType === 'markdown') {
+      editorRef.current?.setContent(diskContent, { preserveScroll: true })
+    }
+    setExternalConflicts(prev => {
+      const next = { ...prev }
+      delete next[filePath]
+      return next
+    })
+    flashLiveSyncNotice()
+  }, [filePath, activeTabId, activeTab?.fileType, externalConflicts, flashLiveSyncNotice])
+
+  const handleDismissExternalConflict = useCallback(() => {
+    if (!filePath) return
+    setExternalConflicts(prev => {
+      const next = { ...prev }
+      delete next[filePath]
+      return next
+    })
+  }, [filePath])
+
+  // Handle keyboard shortcuts (including ones normally fired by Electron's native menu in web mode)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey
+      if (!mod) return
+
       // Ctrl+P - Command palette
-      if ((e.metaKey || e.ctrlKey) && e.key === 'p') {
+      if (e.key === 'p') {
         e.preventDefault()
         setShowCommandPalette(true)
       }
+      // Ctrl+S - Save (always handled in web mode; ProseMirror handles it in markdown too)
+      if (!e.shiftKey && e.key === 's' && !isElectron) {
+        e.preventDefault()
+        handleSave()
+      }
       // Ctrl+Shift+S - Save As
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'S') {
+      if (e.shiftKey && (e.key === 'S' || e.key === 's')) {
         e.preventDefault()
         handleSaveAs()
       }
-      // Ctrl+B - Toggle workspace
-      if ((e.metaKey || e.ctrlKey) && e.key === 'b') {
+      // Ctrl+O - Open file (web mode fallback for native menu)
+      if (!e.shiftKey && e.key === 'o' && !isElectron) {
         e.preventDefault()
-        setShowWorkspace(v => !v)
+        window.electron.file.open()
+      }
+      // Ctrl+\ - Toggle Source Canvas panel (Markdown or HTML)
+      if (e.key === '\\') {
+        e.preventDefault()
+        editorRef.current?.toggleSource()
+      }
+      // Ctrl+B - Toggle workspace (only when focus isn't inside ProseMirror, where Ctrl+B is bold)
+      if (!e.shiftKey && e.key === 'b') {
+        const target = e.target as HTMLElement | null
+        if (!target?.closest('.ProseMirror')) {
+          e.preventDefault()
+          setShowWorkspace(v => !v)
+        }
       }
       // Ctrl+T - New tab
-      if ((e.metaKey || e.ctrlKey) && e.key === 't') {
+      if (!e.shiftKey && e.key === 't') {
         e.preventDefault()
         createNewTab()
       }
       // Ctrl+W - Close tab
-      if ((e.metaKey || e.ctrlKey) && e.key === 'w') {
+      if (!e.shiftKey && e.key === 'w') {
         e.preventDefault()
         if (activeTabId) {
           closeTab(activeTabId)
         }
       }
-      // Ctrl+M - Toggle agent panel
-      if ((e.metaKey || e.ctrlKey) && e.key === 'm') {
-        e.preventDefault()
-        setShowAgent(v => !v)
-      }
       // Ctrl+, - Open settings
-      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+      if (e.key === ',') {
         e.preventDefault()
         setShowSettings(true)
       }
-      // Ctrl+Shift+T - Toggle terminal
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'T') {
+      // Ctrl+Shift+T - Toggle terminal (desktop only)
+      if (e.shiftKey && (e.key === 'T' || e.key === 't') && isElectron) {
         e.preventDefault()
         setShowTerminal(v => !v)
       }
       // Ctrl+Shift+A - Add folder to workspace
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'A') {
+      if (e.shiftKey && (e.key === 'A' || e.key === 'a')) {
         e.preventDefault()
         handleOpenFolder()
       }
-      // Ctrl+N - New window (handled by main process)
-      // We don't prevent default here, let it go to the main process
+      // Ctrl+Shift+D - Toggle Show Edits
+      if (e.shiftKey && (e.key === 'D' || e.key === 'd')) {
+        e.preventDefault()
+        setShowEdits(v => !v)
+      }
+      // Ctrl+Shift+C - Toggle Markus Collaborator panel
+      if (e.shiftKey && (e.key === 'C' || e.key === 'c')) {
+        e.preventDefault()
+        setShowCollaborator(v => !v)
+      }
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleSaveAs, createNewTab, closeTab, activeTabId, handleOpenFolder])
+  }, [handleSave, handleSaveAs, createNewTab, closeTab, activeTabId, handleOpenFolder, isElectron])
 
-  // Handle opening file from explorer
   const handleOpenFileFromExplorer = useCallback(async (openFilePath: string) => {
     await window.electron.file.openPath(openFilePath)
   }, [])
 
-  // Handle drag and drop
+  // Handle drag and drop (works in both Electron with native paths and Web with File API)
   useEffect(() => {
-    // Extensions that should trigger the import conversion dialog
     const IMPORTABLE_EXTENSIONS = ['.docx', '.doc', '.odt', '.pdf']
 
     const handleDrop = async (e: DragEvent) => {
-      // Skip if already handled by a nested handler (e.g., FileTreeItem's onDrop).
-      // React's stopPropagation only stops synthetic events, but preventDefault
-      // propagates to the native event — so we use it as a signal.
       if (e.defaultPrevented) return
       e.preventDefault()
       e.stopPropagation()
 
-      // Check for URL drops (e.g., dragging a link from a browser).
-      // When dragging a URL, dataTransfer has text but no files.
       const droppedUrl = extractDroppedUrl(e.dataTransfer)
       if (droppedUrl) {
         await importUrlToTab(droppedUrl)
@@ -850,13 +1082,22 @@ function App() {
       const items = Array.from(e.dataTransfer?.files || [])
       if (items.length === 0) return
 
-      const firstItem = items[0] as File & { path: string }
+      const firstItem = items[0] as File & { path?: string }
       const droppedPath = firstItem.path
-      if (!droppedPath) return
 
-      // Check if the file is an importable document format (DOCX, ODT, PDF).
-      // These would open as garbled raw content without conversion, so we
-      // intercept them before the normal file-open path.
+      // Web browser fallback: File objects don't expose `.path`, so read them directly
+      if (!droppedPath) {
+        const virtualPath = `/workspace/${firstItem.name}`
+        if (isBinaryFile(getFileType(firstItem.name))) {
+          const base64 = await readFileAsBase64(firstItem)
+          openBinaryFileInTab(virtualPath, base64)
+        } else {
+          const text = await firstItem.text()
+          openFileInTab(virtualPath, text)
+        }
+        return
+      }
+
       const ext = '.' + (droppedPath.split('.').pop() || '').toLowerCase()
       if (IMPORTABLE_EXTENSIONS.includes(ext)) {
         const basename = droppedPath.split('/').pop() || droppedPath
@@ -876,10 +1117,8 @@ function App() {
       const isSupported = isSupportedFile(fileType)
 
       if (isSupported) {
-        // Open supported files in the editor
         await window.electron.file.openPath(droppedPath)
       } else {
-        // For unsupported files or folders, try to add to workspace
         const gitResult = await window.electron.explorer.getGitRoot(droppedPath)
         if (gitResult.success && gitResult.gitRoot) {
           addFolderToWorkspace(gitResult.gitRoot)
@@ -900,96 +1139,88 @@ function App() {
       document.removeEventListener('drop', handleDrop)
       document.removeEventListener('dragover', handleDragOver)
     }
-  }, [addFolderToWorkspace, importUrlToTab])
+  }, [addFolderToWorkspace, importUrlToTab, openBinaryFileInTab, openFileInTab])
 
   const handleContentChange = useCallback((newContent: string, newWordCount: number, newCharCount: number) => {
-    if (activeTabId) {
-      updateTabContent(activeTabId, newContent)
+    const targetTabId = activeTabIdRef.current
+    if (targetTabId) {
+      updateTabContent(targetTabId, newContent)
     }
     setWordCount(newWordCount)
     setCharCount(newCharCount)
-  }, [activeTabId, updateTabContent])
+  }, [updateTabContent])
 
-  /**
-   * Handles changes from the split view code editor.
-   * Updates tab content immediately (so save always works) and pushes
-   * to ProseMirror on a 300ms debounce to keep the WYSIWYG side in sync.
-   * The CodeEditor's hasTextFocus() guard prevents ProseMirror's
-   * re-serialized output from resetting the cursor while the user types.
-   */
-  const handleSplitCodeChange = useCallback((newContent: string) => {
-    if (activeTabId) {
-      updateTabContent(activeTabId, newContent)
+  const handleBinaryChange = useCallback((newBinaryData: string) => {
+    const targetTabId = activeTabIdRef.current
+    if (targetTabId) {
+      updateTabBinaryData(targetTabId, newBinaryData)
     }
-    if (splitSyncTimerRef.current) clearTimeout(splitSyncTimerRef.current)
-    splitSyncTimerRef.current = setTimeout(() => {
-      editorRef.current?.setContent(newContent)
-    }, 300)
-  }, [activeTabId, updateTabContent])
+  }, [updateTabBinaryData])
 
-  // Clean up split sync timer
   useEffect(() => {
     return () => {
-      if (splitSyncTimerRef.current) clearTimeout(splitSyncTimerRef.current)
+      if (liveSyncTimerRef.current) clearTimeout(liveSyncTimerRef.current)
     }
   }, [])
 
-  const handleSave = useCallback(async () => {
-    // Flush any pending split view sync so ProseMirror has the latest content
-    if (splitSyncTimerRef.current) {
-      clearTimeout(splitSyncTimerRef.current)
-      splitSyncTimerRef.current = undefined
+  // Auto-open the Collaborator panel whenever a comment or selection is sent to Markus
+  useEffect(() => {
+    const unsubComment = onCommentToCollaborator(() => setShowCollaborator(true))
+    const unsubSelection = onSelectionToCollaborator(() => setShowCollaborator(true))
+    return () => {
+      unsubComment()
+      unsubSelection()
     }
-    const currentContent = editorRef.current?.getContent() || content
-    if (filePath) {
-      const result = await window.electron.file.save(currentContent)
-      if (result.success && activeTabId) {
-        markTabSaved(activeTabId, currentContent)
-      }
-    } else {
-      const result = await window.electron.file.saveAs(currentContent)
-      if (result.success && result.filePath && activeTabId) {
-        markTabSaved(activeTabId, currentContent, result.filePath)
-      }
-    }
-  }, [content, filePath, activeTabId, markTabSaved])
+  }, [])
 
-  // Memoized arrays for Markus panel
-  const workspaceFolders = useMemo(() => folders.map(f => f.path), [folders])
-  const openFilePaths = useMemo(() =>
-    tabs.filter(t => t.filePath).map(t => t.filePath!),
-    [tabs]
-  )
+  const workspaceFolderPaths = useMemo(() => folders.map(f => f.path), [folders])
+
+  // Extract open margin comments from the active markdown tab for CollaboratorPanel
+  const openComments = useMemo<DocumentCommentInput[]>(() => {
+    if (activeFileType !== 'markdown' || !activeContent) return []
+    const { cleaned, comments } = extractComments(activeContent)
+    return comments
+      .filter(c => c.thread.entries.length > 0)
+      .map(c => ({
+        id: c.thread.id,
+        highlightedText: cleaned.slice(c.startOffset, c.endOffset),
+        entries: c.thread.entries,
+        filePath
+      }))
+  }, [activeFileType, activeContent, filePath])
 
   const commands = [
     { id: 'newTab', label: 'New Tab', shortcut: 'Ctrl+T', action: createNewTab },
     { id: 'closeTab', label: 'Close Tab', shortcut: 'Ctrl+W', action: () => activeTabId && closeTab(activeTabId) },
     { id: 'open', label: 'Open File', shortcut: 'Ctrl+O', action: () => window.electron.file.open() },
-    { id: 'openFolder', label: 'Open Folder', action: handleOpenFolder },
+    { id: 'openFolder', label: 'Open Folder', shortcut: 'Ctrl+Shift+A', action: handleOpenFolder },
     { id: 'save', label: 'Save', shortcut: 'Ctrl+S', action: handleSave },
     { id: 'saveAs', label: 'Save As...', shortcut: 'Ctrl+Shift+S', action: handleSaveAs },
     { id: 'workspace', label: 'Toggle Workspace', shortcut: 'Ctrl+B', action: () => setShowWorkspace(v => !v) },
-    { id: 'agent', label: 'Toggle Agent', shortcut: 'Ctrl+M', action: () => setShowAgent(v => !v) },
-    { id: 'split', label: 'Toggle Split View', shortcut: 'Ctrl+\\', action: () => setShowSplitView(v => !v) },
+    { id: 'collaborator', label: 'Toggle Markus Collaborator', shortcut: 'Ctrl+Shift+C', action: () => setShowCollaborator(v => !v) },
+    { id: 'split', label: 'Toggle Source View', shortcut: 'Ctrl+\\', action: () => editorRef.current?.toggleSource() },
     { id: 'theme-light', label: 'Light Theme', action: () => setTheme('light') },
     { id: 'theme-dark', label: 'Dark Theme', action: () => setTheme('dark') },
     { id: 'theme-system', label: 'System Theme', action: () => setTheme('system') },
     { id: 'addComment', label: 'Add Comment', shortcut: 'Ctrl+Alt+M', action: () => editorRef.current?.addComment() },
     { id: 'toggleComments', label: 'Toggle Comments', action: () => editorRef.current?.toggleComments() },
     { id: 'toggleMetadata', label: 'Toggle Metadata', action: () => editorRef.current?.toggleMetadata() },
-    { id: 'terminal', label: 'Toggle Terminal', shortcut: 'Ctrl+Shift+T', action: () => setShowTerminal(v => !v) },
     { id: 'settings', label: 'Settings', shortcut: 'Ctrl+,', action: () => setShowSettings(true) },
-    { id: 'import', label: 'Import Document...', shortcut: 'Ctrl+Shift+I', action: handleImport },
-    { id: 'exportDocx', label: 'Export as Word Document', action: () => handleExport('docx') },
-    { id: 'exportOdt', label: 'Export as OpenDocument', action: () => handleExport('odt') },
     { id: 'exportHtml', label: 'Export as HTML', action: () => handleExport('html') },
+    ...(isElectron ? [
+      { id: 'terminal', label: 'Toggle Terminal', shortcut: 'Ctrl+Shift+T', action: () => setShowTerminal(v => !v) },
+      { id: 'import', label: 'Import Document...', shortcut: 'Ctrl+Shift+I', action: handleImport },
+      { id: 'importUrl', label: 'Import from URL...', shortcut: 'Ctrl+Shift+U', action: () => setShowUrlImport(true) },
+      { id: 'exportDocx', label: 'Export as Word Document', action: () => handleExport('docx') },
+      { id: 'exportOdt', label: 'Export as OpenDocument', action: () => handleExport('odt') }
+    ] : []),
     ...(isGitRepo ? [
-      { id: 'git', label: 'Git Panel', action: () => setShowGitPanel(v => !v) },
+      { id: 'git', label: 'Git Panel', action: () => setShowGitPanel(v => !v) }
     ] : [])
   ]
 
   return (
-    <div className="h-screen flex flex-col bg-background">
+    <div className="h-screen flex flex-col bg-background text-foreground">
       {/* Warning banner when file is behind remote */}
       {isGitRepo && (
         <ConflictBanner
@@ -999,7 +1230,7 @@ function App() {
         />
       )}
 
-      {/* Tab bar */}
+      {/* Unified top navigation & tab bar */}
       <TabBar
         tabs={tabs}
         activeTabId={activeTabId}
@@ -1008,35 +1239,84 @@ function App() {
         onNewTab={createNewTab}
         showWorkspace={showWorkspace}
         onToggleWorkspace={() => setShowWorkspace(v => !v)}
-        showAgent={showAgent}
-        onToggleAgent={() => setShowAgent(v => !v)}
         isVertical={isVertical}
+        isDirty={isDirty}
+        isMarkdownTab={activeTab?.fileType === 'markdown'}
+        canToggleSource={activeTab?.fileType === 'markdown' || activeTab?.fileType === 'html'}
+        canToggleMetadata={activeTab?.fileType === 'markdown' || activeTab?.fileType === 'image'}
+        onToggleSource={() => editorRef.current?.toggleSource()}
+        theme={theme}
+        onThemeChange={setTheme}
+        onSave={handleSave}
+        onSaveAs={handleSaveAs}
+        onOpenFile={() => window.electron.file.open()}
+        onOpenFolder={handleOpenFolder}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
+        onOpenSettings={() => setShowSettings(true)}
+        showTerminal={showTerminal}
+        onToggleTerminal={() => setShowTerminal(v => !v)}
+        showCollaborator={showCollaborator}
+        onToggleCollaborator={() => setShowCollaborator(v => !v)}
+        isElectron={isElectron}
+        onImportDocument={handleImport}
+        onImportUrl={() => setShowUrlImport(true)}
+        onExport={handleExport}
+        onToggleComments={() => editorRef.current?.toggleComments()}
+        onToggleMetadata={() => editorRef.current?.toggleMetadata()}
       />
 
-      {/* Quake-style dropdown terminal — fixed overlay, doesn't affect layout */}
-      <QuakeTerminal
-        visible={showTerminal}
-        height={terminalHeight}
-        onHeightChange={setTerminalHeight}
-        opacity={terminalOpacity}
-        onToggle={() => setShowTerminal(v => !v)}
-        cwd={folders[0]?.path}
-      />
+      {/* Non-blocking banner when disk changed while current tab has unsaved local edits */}
+      {filePath && filePath in externalConflicts && (
+        <div className="flex items-center justify-between gap-3 px-4 py-2 bg-amber-500/12 border-b border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs flex-shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <RefreshCw className="w-3.5 h-3.5 flex-shrink-0" />
+            <span className="truncate">
+              <strong>{activeTab?.title}</strong> was updated on disk while you have unsaved edits.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            <button
+              onClick={handleLoadExternalVersion}
+              className="px-2.5 py-1 rounded-md bg-amber-600 text-white hover:bg-amber-700 font-medium transition-colors"
+            >
+              Load Disk Version
+            </button>
+            <button
+              onClick={handleDismissExternalConflict}
+              className="px-2.5 py-1 rounded-md border border-amber-500/40 hover:bg-amber-500/15 font-medium transition-colors"
+            >
+              Keep My Edits
+            </button>
+          </div>
+        </div>
+      )}
 
-      <main className={cn("flex-1 flex overflow-hidden", isVertical && "flex-col")}>
-        {/* Workspace with multiple folder panels */}
+      {/* Quake-style dropdown terminal — Electron desktop only */}
+      {isElectron && (
+        <QuakeTerminal
+          visible={showTerminal}
+          height={terminalHeight}
+          onHeightChange={setTerminalHeight}
+          opacity={terminalOpacity}
+          onToggle={() => setShowTerminal(v => !v)}
+          cwd={folders[0]?.path}
+        />
+      )}
+
+      <main className={cn('flex-1 flex overflow-hidden', isVertical && 'flex-col')}>
+        {/* Workspace sidebar */}
         {showWorkspace && (
           <>
             <div
               className={cn(
-                "flex flex-col flex-shrink-0 overflow-hidden",
-                isVertical ? "border-b border-border" : "border-r border-border"
+                'flex flex-col flex-shrink-0 overflow-hidden',
+                isVertical ? 'border-b border-border/80' : 'border-r border-border/80'
               )}
               style={isVertical ? { height: workspaceDimension } : { width: workspaceDimension }}
             >
               <Workspace
                 folders={folders}
-                onFoldersChange={setFolders}
+                onFoldersChange={handleFoldersChange}
                 onAddFolder={addFolderToWorkspace}
                 onOpenFile={handleOpenFileFromExplorer}
                 activeFilePath={filePath}
@@ -1053,9 +1333,9 @@ function App() {
             {/* Resize handle */}
             <div
               className={cn(
-                "hover:bg-primary/50 active:bg-primary transition-colors",
-                isVertical ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize",
-                isResizing && "bg-primary"
+                'hover:bg-primary/40 active:bg-primary transition-colors flex-shrink-0',
+                isVertical ? 'h-1 cursor-row-resize' : 'w-1 cursor-col-resize',
+                isResizing && 'bg-primary'
               )}
               onMouseDown={(e) => {
                 e.preventDefault()
@@ -1063,9 +1343,9 @@ function App() {
                 const startPos = isVertical ? e.clientY : e.clientX
                 const startSize = workspaceDimension
 
-                const handleMouseMove = (e: MouseEvent) => {
-                  const currentPos = isVertical ? e.clientY : e.clientX
-                  const [min, max] = isVertical ? [100, 400] : [150, 500]
+                const handleMouseMove = (moveEvent: MouseEvent) => {
+                  const currentPos = isVertical ? moveEvent.clientY : moveEvent.clientX
+                  const [min, max] = isVertical ? [120, 420] : [180, 480]
                   const newSize = Math.max(min, Math.min(max, startSize + currentPos - startPos))
                   setWorkspaceDimension(newSize)
                 }
@@ -1083,64 +1363,49 @@ function App() {
           </>
         )}
 
-        {/* Editor/Viewer - split view only for markdown files */}
+        {/* Editor/Viewer — hosts its own unified Canvas sidepanel (Source / Comments) */}
         {activeTab && (
-          <>
-            <div className={cn(
-              "flex-1 flex flex-col overflow-hidden",
-              showSplitView && activeTab.fileType === 'markdown' && "w-1/2"
-            )}>
-              <div className="flex-1 overflow-auto">
-                <FileViewer
-                  ref={editorRef}
-                  tab={activeTab}
-                  onContentChange={handleContentChange}
-                  onSave={handleSave}
-                  commentAuthor={commentAuthor}
-                  showEdits={showEdits}
-                />
-              </div>
+          <div className="flex-1 flex flex-col overflow-hidden min-w-0">
+            <div className="flex-1 overflow-hidden">
+              <FileViewer
+                ref={editorRef}
+                tab={activeTab}
+                onContentChange={handleContentChange}
+                onBinaryChange={handleBinaryChange}
+                onSave={handleSave}
+                commentAuthor={commentAuthor}
+                showEdits={showEdits}
+                canvasPanelPercent={canvasPanelPercent}
+                onCanvasPanelPercentChange={setCanvasPanelPercent}
+              />
             </div>
-            {/* Split view: raw markdown source in Monaco code editor */}
-            {showSplitView && activeTab.fileType === 'markdown' && (
-              <div className="w-1/2 border-l border-border overflow-hidden">
-                <CodeEditor
-                  content={content}
-                  filePath={filePath}
-                  onChange={handleSplitCodeChange}
-                  onSave={handleSave}
-                />
-              </div>
-            )}
-          </>
+          </div>
         )}
 
-        {/* Agent widget */}
-        {showAgent && (
+        {/* Markus Collaborator panel (DeepSeek Harness ACP + Verifier Subagent) */}
+        {showCollaborator && (
           <>
-            {/* Resize handle */}
             <div
               className={cn(
-                "hover:bg-primary/50 active:bg-primary transition-colors",
-                isVertical ? "h-1 cursor-row-resize" : "w-1 cursor-col-resize",
-                isResizingAgent && "bg-primary"
+                'hover:bg-primary/40 active:bg-primary transition-colors flex-shrink-0',
+                isVertical ? 'h-1 cursor-row-resize' : 'w-1 cursor-col-resize',
+                isResizingCollaborator && 'bg-primary'
               )}
               onMouseDown={(e) => {
                 e.preventDefault()
-                setIsResizingAgent(true)
+                setIsResizingCollaborator(true)
                 const startPos = isVertical ? e.clientY : e.clientX
-                const startSize = agentDimension
+                const startSize = collaboratorDimension
 
-                const handleMouseMove = (e: MouseEvent) => {
-                  // Markus panel resizes from the top/left edge, so subtract delta
-                  const currentPos = isVertical ? e.clientY : e.clientX
-                  const [min, max] = isVertical ? [150, 500] : [250, 600]
+                const handleMouseMove = (moveEvent: MouseEvent) => {
+                  const currentPos = isVertical ? moveEvent.clientY : moveEvent.clientX
+                  const [min, max] = isVertical ? [180, 500] : [280, 620]
                   const newSize = Math.max(min, Math.min(max, startSize - (currentPos - startPos)))
-                  setAgentDimension(newSize)
+                  setCollaboratorDimension(newSize)
                 }
 
                 const handleMouseUp = () => {
-                  setIsResizingAgent(false)
+                  setIsResizingCollaborator(false)
                   document.removeEventListener('mousemove', handleMouseMove)
                   document.removeEventListener('mouseup', handleMouseUp)
                 }
@@ -1151,14 +1416,18 @@ function App() {
             />
             <div
               className={cn(
-                "flex flex-col flex-shrink-0 overflow-hidden",
-                isVertical ? "border-t border-border" : "border-l border-border"
+                'flex flex-col flex-shrink-0 overflow-hidden',
+                isVertical ? 'border-t border-border/80' : 'border-l border-border/80'
               )}
-              style={isVertical ? { height: agentDimension } : { width: agentDimension }}
+              style={isVertical ? { height: collaboratorDimension } : { width: collaboratorDimension }}
             >
-              <AgentWidget
-                workspaceFolders={workspaceFolders}
-                openFiles={openFilePaths}
+              <CollaboratorPanel
+                workspaceFolders={workspaceFolderPaths}
+                activeFilePath={filePath}
+                activeFileIsDirty={isDirty}
+                openComments={openComments}
+                onOpenFile={handleOpenFileFromExplorer}
+                onOpenSettings={() => setShowSettings(true)}
               />
             </div>
           </>
@@ -1170,7 +1439,10 @@ function App() {
         charCount={charCount}
         isDirty={isDirty}
         filePath={filePath}
+        fileType={activeTab?.fileType}
         isGitRepo={isGitRepo}
+        isElectron={isElectron}
+        liveSyncNotice={liveSyncNotice}
         onGitClick={() => setShowGitPanel(true)}
       />
 
@@ -1190,6 +1462,9 @@ function App() {
       <SettingsView
         open={showSettings}
         onOpenChange={setShowSettings}
+        theme={theme}
+        onThemeChange={setTheme}
+        isElectron={isElectron}
       />
 
       <UrlInputDialog
@@ -1206,6 +1481,9 @@ function App() {
           onCancel={handleConflictCancel}
         />
       )}
+
+      {/* Browser-mode in-app modal dialogs */}
+      <WebDialog />
     </div>
   )
 }

@@ -73,7 +73,8 @@ export function addCommentCommand(
     tr.setMeta(commentPluginKey, {
       threads,
       activeCommentId: id,
-      showComments: true
+      showComments: true,
+      contextMenu: null
     } satisfies CommentPluginMeta)
 
     dispatch(tr)
@@ -190,7 +191,11 @@ export function createCommentPlugin(
     },
 
     props: {
-      handleClick(view, pos) {
+      handleClick(view, pos, event) {
+        // Only treat primary (left) clicks as normal editor clicks — right-clicks
+        // open the context menu and must not immediately dismiss it.
+        if (event.button !== 0) return false
+
         // Check if the click is on a comment-marked text
         const { doc } = view.state
         const $pos = doc.resolve(pos)
@@ -226,6 +231,17 @@ export function createCommentPlugin(
       },
 
       handleDOMEvents: {
+        mousedown(view, event) {
+          const mouseEvent = event as MouseEvent
+          // Preserve an active text selection when right-clicking so the
+          // subsequent contextmenu event still sees the selected range.
+          if (mouseEvent.button === 2 && !view.state.selection.empty) {
+            mouseEvent.preventDefault()
+            return true
+          }
+          return false
+        },
+
         contextmenu(view, event) {
           const { state } = view
           const { from, to, empty } = state.selection

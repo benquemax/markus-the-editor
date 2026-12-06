@@ -5,10 +5,11 @@
  * Provides bi-directional sync between the raw JSON editor and the tree view.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react'
+import { useState, useCallback, useMemo } from 'react'
 import { JSONTree } from 'react-json-tree'
 import { MonacoWrapper } from './MonacoWrapper'
 import { AlertCircle } from 'lucide-react'
+import { useDarkMode } from '../../lib/useDarkMode'
 
 interface JsonEditorProps {
   content: string
@@ -63,8 +64,8 @@ const jsonTreeDarkTheme = {
 export function JsonEditor({ content, onChange, onSave }: JsonEditorProps) {
   const [parseError, setParseError] = useState<string | null>(null)
 
-  // Detect if we're in dark mode
-  const isDarkMode = document.documentElement.classList.contains('dark')
+  // Reactively track dark mode so JSONTree switches theme immediately
+  const isDarkMode = useDarkMode()
 
   // Parse JSON for tree view, with error handling
   const jsonData = useMemo(() => {
@@ -82,18 +83,6 @@ export function JsonEditor({ content, onChange, onSave }: JsonEditorProps) {
       return null
     }
   }, [content])
-
-  // Listen for dark mode changes
-  useEffect(() => {
-    const observer = new MutationObserver(() => {
-      // Force re-render when dark mode changes
-    })
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['class']
-    })
-    return () => observer.disconnect()
-  }, [])
 
   const handleEditorChange = useCallback((value: string) => {
     onChange(value)

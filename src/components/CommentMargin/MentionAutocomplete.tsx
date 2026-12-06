@@ -2,7 +2,7 @@
  * MentionAutocomplete Component
  *
  * Dropdown popup that appears when user types '@' in a comment input.
- * Shows git collaborators and the special @markus option.
+ * Shows git collaborators.
  * Positioned above the input field.
  */
 
@@ -29,8 +29,8 @@ export function MentionAutocomplete({ query, anchorRect, onSelect, onClose }: Me
     window.electron.git.getCollaborators().then(setCollaborators).catch(() => {})
   }, [])
 
-  // Build filtered options: always include @markus, plus matching collaborators
-  const allOptions = ['markus', ...collaborators.filter(c => c.toLowerCase() !== 'markus')]
+  // Build filtered options: always offer @agent plus git collaborators
+  const allOptions = ['agent', ...collaborators.filter(c => c.toLowerCase() !== 'agent')]
   const filtered = query
     ? allOptions.filter(name => name.toLowerCase().startsWith(query.toLowerCase()))
     : allOptions

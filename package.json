@@ -1,6 +1,6 @@
 {
   "name": "markus-the-editor",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "description": "A local WYSIWYG Markdown editor built with Electron, React, and ProseMirror",
   "main": "dist-electron/main.js",
   "author": {
@@ -10,10 +10,14 @@
   "license": "MIT",
   "scripts": {
     "dev": "vite",
+    "dev:web": "VITE_WEB_ONLY=true vite",
     "build": "tsc && vite build",
+    "build:web": "tsc && VITE_WEB_ONLY=true vite build",
+    "preview": "vite preview --port 4183",
     "electron": "electron .",
     "dev:full": "rm -f dist-electron/main.js dist-electron/preload.js && concurrently -k \"vite\" \"wait-on http://localhost:5183 && wait-on dist-electron/main.js && sleep 3 && VITE_DEV_SERVER_URL=http://localhost:5183 electron .\"",
     "dist": "npm run build && electron-builder --publish=never",
+    "prepare:bundled-dsh": "mkdir -p resources/dsh && npm install --prefix resources/dsh --omit=dev --no-audit --no-fund @deepseek-ai/dsh",
     "lint": "eslint src electron --ext .ts,.tsx",
     "test": "vitest run",
     "test:watch": "vitest",

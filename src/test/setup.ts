@@ -5,10 +5,13 @@ import { vi } from 'vitest'
 const mockElectron = {
   file: {
     save: vi.fn().mockResolvedValue({ success: true }),
+    saveBinary: vi.fn().mockResolvedValue({ success: true }),
     saveAs: vi.fn().mockResolvedValue({ success: true }),
     open: vi.fn().mockResolvedValue(undefined),
     openPath: vi.fn().mockResolvedValue({ success: true }),
     getCurrentPath: vi.fn().mockResolvedValue(null),
+    watch: vi.fn().mockResolvedValue({ success: true }),
+    unwatch: vi.fn().mockResolvedValue({ success: true }),
     onNew: vi.fn().mockReturnValue(() => {}),
     onOpened: vi.fn().mockReturnValue(() => {}),
     onRequestContent: vi.fn().mockReturnValue(() => {}),
@@ -54,7 +57,25 @@ const mockElectron = {
     onAddComment: vi.fn().mockReturnValue(() => {}),
     onToggleComments: vi.fn().mockReturnValue(() => {}),
     onToggleShowEdits: vi.fn().mockReturnValue(() => {}),
-    onOpenSettings: vi.fn().mockReturnValue(() => {})
+    onOpenSettings: vi.fn().mockReturnValue(() => {}),
+    onToggleTerminal: vi.fn().mockReturnValue(() => {}),
+    onToggleCollaborator: vi.fn().mockReturnValue(() => {})
+  },
+  dsh: {
+    getStatus: vi.fn().mockResolvedValue({ state: 'disconnected', command: 'dsh', configOptions: [] }),
+    getSettings: vi.fn().mockResolvedValue({ dshSource: 'auto', command: 'dsh', autoVerify: false, maxVerifyRounds: 4, extraEffortAspects: [], autoApproveEdits: true, mcpServers: [] }),
+    setSettings: vi.fn().mockResolvedValue({ dshSource: 'auto', command: 'dsh', autoVerify: false, maxVerifyRounds: 4, extraEffortAspects: [], autoApproveEdits: true, mcpServers: [] }),
+    discoverMcpServers: vi.fn().mockResolvedValue([]),
+    getRuntimeInfo: vi.fn().mockResolvedValue({ systemAvailable: false, systemPath: null, systemVersion: null, bundledAvailable: false, bundledPath: null, bundledVersion: null, bundledKind: null, nodeVersion: 'v22.0.0', nodeCompatible: true }),
+    installBundled: vi.fn().mockResolvedValue({ success: false, info: { systemAvailable: false, systemPath: null, systemVersion: null, bundledAvailable: false, bundledPath: null, bundledVersion: null, bundledKind: null, nodeVersion: 'v22.0.0', nodeCompatible: true } }),
+    connect: vi.fn().mockResolvedValue({ state: 'disconnected', command: 'dsh', configOptions: [] }),
+    newSession: vi.fn().mockResolvedValue({ state: 'disconnected', command: 'dsh', configOptions: [] }),
+    setConfigOption: vi.fn().mockResolvedValue({ success: true, configOptions: [] }),
+    prompt: vi.fn().mockResolvedValue({ success: true }),
+    verifyNow: vi.fn().mockResolvedValue({ success: true }),
+    cancel: vi.fn().mockResolvedValue({ success: true }),
+    resolvePermission: vi.fn().mockResolvedValue({ success: true }),
+    onEvent: vi.fn().mockReturnValue(() => {})
   },
   explorer: {
     readDirectory: vi.fn().mockResolvedValue({ success: true, entries: [] }),
