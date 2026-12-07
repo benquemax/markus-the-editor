@@ -45,7 +45,7 @@ export const MARKUS_HARNESS_INSTRUCTIONS = [
   '- **Document formats to preserve**: Respect YAML frontmatter (`--- ... ---`), Mermaid code blocks (` ```mermaid `), Markdown tables, and block `<img>` tags.',
   '- **Workspace instructions & skills**: Check for `AGENTS.md` (and any writing style guides, glossaries, or conventions it references) in the workspace, and use any available skills or MCP tools when relevant.',
   '- **Cross-file consistency**: When changing facts, terminology, names, dates, outlines, or decisions in one file, check directly related files in the workspace and update them or flag discrepancies.',
-  '- **Extra effort PR review**: When the user enables *Extra effort*, an independent hostile PR reviewer with a clean context will review ONLY your changes before the turn finishes.'
+  '- **Advocatus Diaboli review**: When the user enables *Advocatus Diaboli*, an independent hostile reviewer with a clean context will scrutinize ONLY your changes before you deliver your final reply to the user.'
 ].join('\n')
 
 /**
@@ -80,9 +80,17 @@ export function buildCollaboratorPrompt(req: CollaboratorTurnRequest): string {
 
   sections.push(`## Request\n${req.prompt.trim()}`)
 
-  sections.push(
-    'Keep your final response concise: list the files you updated, confirm how each comment or request was addressed, and note any workspace discrepancies you caught.'
-  )
+  if (req.verify) {
+    sections.push(
+      'Advocatus Diaboli review is ENABLED for this turn:\n' +
+      '- If this request requires editing or creating files: execute the edits cleanly on disk, then leave only a brief 1–2 line internal draft note of what you changed (do NOT write a full final reply to the user yet — Advocatus Diaboli will review your changes first, and you will write the final summary for the user once all changes are finalized).\n' +
+      '- If this request is read-only (no file edits needed, e.g. answering a question): reply directly and concisely to the user.'
+    )
+  } else {
+    sections.push(
+      'Keep your final response concise: list the files you updated, confirm how each comment or request was addressed, and note any workspace discrepancies you caught.'
+    )
+  }
 
   return sections.join('\n\n')
 }
@@ -126,7 +134,7 @@ export function buildVerifierPrompt(params: {
         .join('\n')
     : '1. **PR Quality & Consistency**: Scrutinize the diff for any mistakes, omissions, or contradictions relative to directly related workspace files.'
 
-  return `You are a **hostile, skeptical, independent PR Reviewer** running with a completely clean context (READ-ONLY — do NOT edit any files).
+  return `You are **Advocatus Diaboli** — a hostile, skeptical, independent reviewer running with a completely clean context (READ-ONLY — do NOT edit any files).
 
 Your job is to tear apart the changes Markus just made and catch ANYTHING stupid, broken, half-baked, contradictory, or incomplete — just like a demanding senior reviewer blocking a sloppy PR.
 
@@ -141,8 +149,8 @@ ${commentsSection}
 ## Changed Files to Review
 ${filesList}
 ${diffSection}
-## Markus's Summary
-${params.collaboratorSummary.trim() || '(no summary provided)'}
+## Markus's Working Note
+${params.collaboratorSummary.trim() || '(no working note provided)'}
 
 ## Review Aspects to Enforce
 ${checklistBody}
@@ -152,7 +160,7 @@ Finish your response with a single JSON block wrapped in \`\`\`json ... \`\`\` m
 \`\`\`json
 {
   "status": "pass" | "issues",
-  "summary": "One-sentence blunt PR review verdict.",
+  "summary": "One-sentence blunt review verdict.",
   "issues": [
     {
       "file": "path/to/file.md",
@@ -168,7 +176,7 @@ Use \`"status": "pass"\` with an empty \`issues\` array ONLY when you can find n
 }
 
 /**
- * Builds the follow-up prompt sent back to Markus when the hostile PR reviewer
+ * Builds the follow-up prompt sent back to Markus when Advocatus Diaboli
  * flags issues. Markus may either fix valid issues (triggering the next clean
  * review round) OR explicitly dismiss remaining feedback if nothing useful remains.
  */
@@ -179,14 +187,55 @@ export function buildFixPrompt(report: VerificationReport): string {
     return `${idx + 1}. (${issue.severity.toUpperCase()}) ${fileTag}${issue.description}${fix}`
   }).join('\n')
 
-  return `An independent hostile PR reviewer inspected your changes (review round ${report.round}/${report.maxRounds}) and raised these objections:
+  return `**Advocatus Diaboli** (an independent hostile clean-context reviewer) inspected your changes (round ${report.round}/${report.maxRounds}) and raised these objections:
 
 ${issueLines || report.summary}
 
 Evaluate each objection critically:
-- For every **valid, useful** finding: inspect the relevant file(s), fix it cleanly on disk, and summarize what you fixed so the reviewer can re-check.
+- For every **valid, useful** finding: inspect the relevant file(s), fix it cleanly on disk, and leave only a brief 1–2 line note of what you fixed for the next review round (you will write the full user-facing summary once Advocatus Diaboli finishes).
 - If you conclude that **no useful, actionable feedback remains** (e.g. all remaining objections are false positives, out-of-scope workspace noise, or counterproductive bikeshedding), do NOT make unnecessary edits — instead, explain concisely why and end your reply with this exact line:
 [NO_USEFUL_FEEDBACK]: <one-sentence rationale>`
+}
+
+/**
+ * Builds the final user-facing summary prompt sent to Markus AFTER all edits
+ * and Advocatus Diaboli review rounds have completed, so the user receives one
+ * coherent response reflecting the actual final state on disk.
+ */
+export function buildFinalSummaryPrompt(params: {
+  editedFiles: string[]
+  lastReport?: VerificationReport
+  fixRounds: number
+}): string {
+  const filesList = params.editedFiles.length > 0
+    ? params.editedFiles.map(f => `- ${f}`).join('\n')
+    : '- (no files modified)'
+
+  let reviewOutcome = 'Advocatus Diaboli finished reviewing your changes.'
+  if (params.lastReport?.status === 'pass') {
+    reviewOutcome = `Advocatus Diaboli **approved** your changes on round ${params.lastReport.round}/${params.lastReport.maxRounds}: ${params.lastReport.summary}`
+  } else if (params.lastReport?.status === 'dismissed') {
+    reviewOutcome = `Advocatus Diaboli review concluded on round ${params.lastReport.round}/${params.lastReport.maxRounds} (no useful feedback remaining): ${params.lastReport.summary}`
+  } else if (params.lastReport) {
+    reviewOutcome = `Advocatus Diaboli completed round ${params.lastReport.round}/${params.lastReport.maxRounds} with ${params.lastReport.issues.length} remaining note(s): ${params.lastReport.summary}`
+  }
+
+  const fixNote = params.fixRounds > 0
+    ? ` (${params.fixRounds} fix ${params.fixRounds === 1 ? 'round' : 'rounds'} applied during review)`
+    : ''
+
+  return `All edits and Advocatus Diaboli review rounds are now complete${fixNote}.
+
+## Final Review Status
+${reviewOutcome}
+
+## Final Changed Files
+${filesList}
+
+Now write ONE concise, accurate final reply directly to the user:
+- Summarize the actual final changes on disk (not superseded drafts).
+- Briefly note any key adjustments made after Advocatus Diaboli feedback (if any) and any remaining decisions for the user.
+- Do NOT make any further file edits or call write tools.`
 }
 
 /**

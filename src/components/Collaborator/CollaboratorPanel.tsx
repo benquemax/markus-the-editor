@@ -47,18 +47,42 @@ interface ToolCallItem {
   output?: string
 }
 
+type TurnStep =
+  | {
+      id: string
+      kind: 'work' | 'fix' | 'final'
+      label: string
+      round?: number
+      maxRounds?: number
+      thought: string
+      tools: ToolCallItem[]
+      text: string
+    }
+  | {
+      id: string
+      kind: 'review'
+      round?: number
+      maxRounds?: number
+      tools: ToolCallItem[]
+      report?: VerificationReport
+    }
+
 interface TimelineEntry {
   id: string
   kind: 'user' | 'assistant' | 'error'
   text: string
-  thought?: string
   quote?: string
   commentCount?: number
-  tools?: ToolCallItem[]
-  verifications?: VerificationReport[]
-  verifierLog?: string
+  steps?: TurnStep[]
+  advocatusEnabled?: boolean
   editedFiles?: string[]
   isStreaming?: boolean
+}
+
+const WRITE_TOOL_PATTERN = /(write|edit|replace|create|delete|remove|patch|save)/i
+
+function isWriteTool(tool: ToolCallItem): boolean {
+  return tool.role === 'collaborator' && WRITE_TOOL_PATTERN.test(tool.title)
 }
 
 interface CollaboratorPanelProps {
@@ -92,11 +116,11 @@ function formatToolTitle(role: 'collaborator' | 'verifier', title: string): { ba
   const mcpMatch = title.match(/^mcp__([^_]+(?:_[^_]+)*)__(.+)$/)
   if (mcpMatch) {
     return {
-      badge: role === 'verifier' ? `verifier:${mcpMatch[1]}` : mcpMatch[1],
+      badge: role === 'verifier' ? `advocatus:${mcpMatch[1]}` : mcpMatch[1],
       name: mcpMatch[2]
     }
   }
-  return role === 'verifier' ? { badge: 'verifier', name: title } : { name: title }
+  return role === 'verifier' ? { badge: 'advocatus', name: title } : { name: title }
 }
 
 export function CollaboratorPanel({
@@ -120,6 +144,7 @@ export function CollaboratorPanel({
   const [attachedSelection, setAttachedSelection] = useState<{ text: string; filePath?: string | null } | null>(null)
   const [pendingPermissions, setPendingPermissions] = useState<DshPermissionRequest[]>([])
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({})
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({})
   const [usage, setUsage] = useState<{ used: number; size: number } | null>(null)
 
   const scrollEndRef = useRef<HTMLDivElement>(null)
@@ -145,15 +170,32 @@ export function CollaboratorPanel({
       if (mounted && s) setSettings(s)
     }).catch(() => {})
 
+    const makeStepId = (prefix: string) =>
+      `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+
     const ensureAssistantEntry = (): string => {
       if (activeAssistantIdRef.current) return activeAssistantIdRef.current
       const id = `assistant-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
       activeAssistantIdRef.current = id
       setEntries(prev => [
         ...prev,
-        { id, kind: 'assistant', text: '', thought: '', tools: [], verifications: [], isStreaming: true }
+        { id, kind: 'assistant', text: '', steps: [], isStreaming: true }
       ])
       return id
+    }
+
+    const upsertTool = (tools: ToolCallItem[], nextTool: ToolCallItem): ToolCallItem[] => {
+      const next = [...tools]
+      const idx = next.findIndex(t => t.id === nextTool.id)
+      if (idx >= 0) next[idx] = nextTool
+      else next.push(nextTool)
+      return next
+    }
+
+    const updateActiveSteps = (id: string, updater: (steps: TurnStep[]) => TurnStep[]) => {
+      setEntries(prev => prev.map(e =>
+        e.id === id ? { ...e, steps: updater(e.steps || []) } : e
+      ))
     }
 
     const unsub = window.electron.dsh.onEvent((event: DshStreamEvent) => {
@@ -167,10 +209,53 @@ export function CollaboratorPanel({
           }).catch(() => {})
           break
 
-        case 'phase':
+        case 'phase': {
           setPhase(event.phase)
           setPhaseDetail(event.detail || '')
+          if (event.phase === 'idle') break
+
+          const id = ensureAssistantEntry()
+          updateActiveSteps(id, (steps) => {
+            const last = steps[steps.length - 1]
+            if (event.phase === 'working') {
+              if (last?.kind === 'work') return steps
+              return [
+                ...steps,
+                { id: makeStepId('work'), kind: 'work', label: 'Draft changes', thought: '', tools: [], text: '' }
+              ]
+            }
+            if (event.phase === 'verifying') {
+              return [
+                ...steps,
+                { id: makeStepId('review'), kind: 'review', round: event.round, maxRounds: event.maxRounds, tools: [] }
+              ]
+            }
+            if (event.phase === 'fixing') {
+              const roundLabel = event.round ? `Addressing Round ${event.round} feedback` : 'Addressing feedback'
+              return [
+                ...steps,
+                {
+                  id: makeStepId('fix'),
+                  kind: 'fix',
+                  label: roundLabel,
+                  round: event.round,
+                  maxRounds: event.maxRounds,
+                  thought: '',
+                  tools: [],
+                  text: ''
+                }
+              ]
+            }
+            if (event.phase === 'summarizing') {
+              return [
+                ...steps,
+                { id: makeStepId('final'), kind: 'final', label: 'Final response', thought: '', tools: [], text: '' }
+              ]
+            }
+            return steps
+          })
           break
+        }
 
         case 'config_options':
           setStatus(prev => ({ ...prev, configOptions: event.configOptions }))
@@ -181,46 +266,69 @@ export function CollaboratorPanel({
           break
 
         case 'thought': {
+          if (event.role === 'verifier') break
           const id = ensureAssistantEntry()
-          setEntries(prev => prev.map(e =>
-            e.id === id ? { ...e, thought: (e.thought || '') + event.text } : e
-          ))
+          updateActiveSteps(id, (steps) => {
+            const next = [...steps]
+            const last = next[next.length - 1]
+            if (!last || last.kind === 'review') {
+              next.push({ id: makeStepId('work'), kind: 'work', label: 'Draft changes', thought: event.text, tools: [], text: '' })
+              return next
+            }
+            next[next.length - 1] = { ...last, thought: last.thought + event.text }
+            return next
+          })
           break
         }
 
         case 'message': {
+          if (event.role === 'verifier') break
           const id = ensureAssistantEntry()
-          setEntries(prev => prev.map(e => {
-            if (e.id !== id) return e
-            if (event.role === 'verifier') {
-              return { ...e, verifierLog: (e.verifierLog || '') + event.text }
+          updateActiveSteps(id, (steps) => {
+            const next = [...steps]
+            const last = next[next.length - 1]
+            if (!last || last.kind === 'review') {
+              next.push({ id: makeStepId('work'), kind: 'work', label: 'Draft changes', thought: '', tools: [], text: event.text })
+              return next
             }
-            return { ...e, text: e.text + event.text }
-          }))
+            next[next.length - 1] = { ...last, text: last.text + event.text }
+            return next
+          })
           break
         }
 
         case 'tool_call': {
           const id = ensureAssistantEntry()
-          setEntries(prev => prev.map(e => {
-            if (e.id !== id) return e
-            const tools = [...(e.tools || [])]
-            const existingIdx = tools.findIndex(t => t.id === event.toolCallId)
-            const nextTool: ToolCallItem = {
-              id: event.toolCallId,
-              role: event.role,
-              title: event.title,
-              status: event.status,
-              rawInput: event.rawInput,
-              output: event.output
+          const nextTool: ToolCallItem = {
+            id: event.toolCallId,
+            role: event.role,
+            title: event.title,
+            status: event.status,
+            rawInput: event.rawInput,
+            output: event.output
+          }
+          updateActiveSteps(id, (steps) => {
+            const next = [...steps]
+            if (event.role === 'verifier') {
+              for (let i = next.length - 1; i >= 0; i--) {
+                const step = next[i]
+                if (step.kind === 'review') {
+                  next[i] = { ...step, tools: upsertTool(step.tools, nextTool) }
+                  return next
+                }
+              }
+              next.push({ id: makeStepId('review'), kind: 'review', tools: [nextTool] })
+              return next
             }
-            if (existingIdx >= 0) {
-              tools[existingIdx] = nextTool
-            } else {
-              tools.push(nextTool)
+
+            const last = next[next.length - 1]
+            if (!last || last.kind === 'review') {
+              next.push({ id: makeStepId('work'), kind: 'work', label: 'Draft changes', thought: '', tools: [nextTool], text: '' })
+              return next
             }
-            return { ...e, tools }
-          }))
+            next[next.length - 1] = { ...last, tools: upsertTool(last.tools, nextTool) }
+            return next
+          })
           break
         }
 
@@ -230,11 +338,23 @@ export function CollaboratorPanel({
 
         case 'verification_result': {
           const id = ensureAssistantEntry()
-          setEntries(prev => prev.map(e =>
-            e.id === id
-              ? { ...e, verifications: [...(e.verifications || []), event.report] }
-              : e
-          ))
+          updateActiveSteps(id, (steps) => {
+            const next = [...steps]
+            const last = next[next.length - 1]
+            if (last?.kind === 'review' && !last.report) {
+              next[next.length - 1] = { ...last, report: event.report }
+              return next
+            }
+            next.push({
+              id: makeStepId('review'),
+              kind: 'review',
+              round: event.report.round,
+              maxRounds: event.report.maxRounds,
+              tools: [],
+              report: event.report
+            })
+            return next
+          })
           break
         }
 
@@ -299,9 +419,8 @@ export function CollaboratorPanel({
         id: assistantId,
         kind: 'assistant',
         text: '',
-        thought: '',
-        tools: [],
-        verifications: [],
+        steps: [],
+        advocatusEnabled: settings.autoVerify,
         isStreaming: true
       }
     ])
@@ -475,7 +594,7 @@ export function CollaboratorPanel({
           </div>
         </div>
 
-        {/* Model, Reasoning Effort & Extra Effort checkbox */}
+        {/* Model, Reasoning Effort & Advocatus Diaboli checkbox */}
         <div className="flex items-center gap-1.5 flex-wrap">
           {modelOption && renderSelectOption(modelOption)}
           {reasoningOption && renderSelectOption(reasoningOption)}
@@ -486,7 +605,7 @@ export function CollaboratorPanel({
                 ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-medium'
                 : 'border-border/80 bg-background text-muted-foreground hover:text-foreground hover:bg-accent/60'
             )}
-            title="Extra effort: run a clean-context hostile PR reviewer on changes until approved or no useful feedback remains"
+            title="Advocatus Diaboli: run a clean-context hostile reviewer on changes until approved or no useful feedback remains"
           >
             <input
               type="checkbox"
@@ -494,7 +613,7 @@ export function CollaboratorPanel({
               onChange={handleToggleAutoVerify}
               className="w-3 h-3 accent-emerald-600 cursor-pointer"
             />
-            <span>Extra effort</span>
+            <span>Advocatus Diaboli</span>
           </label>
           {status.state !== 'ready' && (
             <button
@@ -557,7 +676,7 @@ export function CollaboratorPanel({
             </div>
             <p className="text-xs font-semibold text-foreground">Collaborate with Markus</p>
             <p className="text-xs mt-1.5 leading-relaxed max-w-[240px]">
-              Highlight text and right-click to leave a comment or send it here. Markus edits files live on disk and runs an independent Verifier Subagent to check <code className="font-mono text-[11px]">AGENTS.md</code> and workspace consistency.
+              Highlight text and right-click to leave a comment or send it here. Markus edits files live on disk and can run <span className="font-medium text-foreground">Advocatus Diaboli</span> to challenge changes in a clean context before replying.
             </p>
           </div>
         )}
@@ -595,174 +714,327 @@ export function CollaboratorPanel({
             )
           }
 
-          const showThought = !!expandedThoughts[entry.id]
+          const steps = entry.steps || []
+          const hasReviewPipeline = steps.some(s => s.kind === 'review' || s.kind === 'final')
+          const lastReviewIdx = steps.reduce((acc, s, i) => (s.kind === 'review' && s.report ? i : acc), -1)
+          const lastReport = lastReviewIdx >= 0
+            ? (steps[lastReviewIdx] as Extract<TurnStep, { kind: 'review' }>).report
+            : undefined
+          const hasFinalMessage = hasReviewPipeline
+            ? steps.some(s => s.kind === 'final' && s.text.trim().length > 0)
+            : steps.some(s => s.kind === 'work' && s.text.trim().length > 0)
+          const dimIntermediateClass = hasFinalMessage
+            ? 'opacity-45 hover:opacity-95 focus-within:opacity-95 transition-opacity duration-300'
+            : ''
+
+          const renderToolList = (tools: ToolCallItem[]) => (
+            <div className="space-y-1">
+              {tools.map(tool => {
+                const summary = summarizeToolInput(tool.rawInput)
+                const formatted = formatToolTitle(tool.role, tool.title)
+                return (
+                  <div
+                    key={tool.id}
+                    className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-border/70 bg-background/70 text-[11px]"
+                  >
+                    {tool.status === 'in_progress' ? (
+                      <Loader2 className="w-3 h-3 animate-spin text-primary flex-shrink-0" />
+                    ) : tool.status === 'failed' ? (
+                      <XCircle className="w-3 h-3 text-destructive flex-shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-3 h-3 text-emerald-500 flex-shrink-0" />
+                    )}
+                    <Wrench className="w-3 h-3 text-muted-foreground flex-shrink-0" />
+                    {formatted.badge && (
+                      <span className="text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary font-mono flex-shrink-0">
+                        {formatted.badge}
+                      </span>
+                    )}
+                    <span className="font-mono font-medium text-foreground flex-shrink-0">
+                      {formatted.name}
+                    </span>
+                    {summary && (
+                      <span className="text-muted-foreground truncate">{summary}</span>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )
 
           return (
             <div key={entry.id} className="space-y-2 text-xs">
-              {/* Collapsible reasoning/thought trace */}
-              {entry.thought && (
-                <div className="rounded-lg border border-border/70 bg-background/60 overflow-hidden">
-                  <button
-                    type="button"
-                    onClick={() => setExpandedThoughts(prev => ({ ...prev, [entry.id]: !prev[entry.id] }))}
-                    className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
-                  >
-                    {showThought ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
-                    <span>Reasoning</span>
-                  </button>
-                  {showThought && (
-                    <div className="px-2.5 pb-2 text-[11px] text-muted-foreground whitespace-pre-wrap border-t border-border/60 pt-1.5 max-h-48 overflow-auto">
-                      {entry.thought}
-                    </div>
-                  )}
-                </div>
-              )}
+              {steps.map((step, sIdx) => {
+                const isLastStep = sIdx === steps.length - 1
+                const isActiveStep = Boolean(entry.isStreaming && isLastStep)
 
-              {/* Tool call activity chips */}
-              {entry.tools && entry.tools.length > 0 && (
-                <div className="space-y-1">
-                  {entry.tools.map(tool => {
-                    const summary = summarizeToolInput(tool.rawInput)
-                    const formatted = formatToolTitle(tool.role, tool.title)
-                    return (
-                      <div
-                        key={tool.id}
-                        className="flex items-center gap-1.5 px-2 py-1 rounded-md border border-border/70 bg-background/70 text-[11px]"
+                // Review step: Advocatus Diaboli inspection tools + verdict card in exact chronological order
+                if (step.kind === 'review') {
+                  const report = step.report
+                  const showReviewTools = expandedSteps[step.id] ?? isActiveStep
+                  return (
+                    <div key={step.id} className={cn('space-y-1.5', dimIntermediateClass)}>
+                      {step.tools.length > 0 && (
+                        <div className="rounded-lg border border-border/60 bg-background/50 overflow-hidden">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedSteps(prev => ({ ...prev, [step.id]: !showReviewTools }))}
+                            className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                          >
+                            {showReviewTools ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                            <span>
+                              Advocatus Diaboli{step.round ? ` · Round ${step.round}` : ''} inspected {step.tools.length} {step.tools.length === 1 ? 'check' : 'checks'}
+                            </span>
+                          </button>
+                          {showReviewTools && (
+                            <div className="px-2 pb-2 pt-1 border-t border-border/50">
+                              {renderToolList(step.tools)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {report && (
+                        <div
+                          className={cn(
+                            'rounded-xl border px-3 py-2.5 space-y-2',
+                            report.status === 'pass'
+                              ? 'border-emerald-500/30 bg-emerald-500/8'
+                              : report.status === 'dismissed'
+                                ? 'border-blue-500/30 bg-blue-500/8'
+                                : 'border-amber-500/40 bg-amber-500/8'
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 font-semibold text-[11px]">
+                              {report.status === 'pass' ? (
+                                <>
+                                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                                  <span className="text-emerald-700 dark:text-emerald-300">
+                                    Advocatus Diaboli Approved (Round {report.round}/{report.maxRounds})
+                                  </span>
+                                </>
+                              ) : report.status === 'dismissed' ? (
+                                <>
+                                  <ShieldCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                                  <span className="text-blue-700 dark:text-blue-300">
+                                    Advocatus Diaboli Concluded — No Useful Feedback Remaining (Round {report.round}/{report.maxRounds})
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
+                                  <span className="text-amber-700 dark:text-amber-300">
+                                    Advocatus Diaboli Flagged {report.issues.length} {report.issues.length === 1 ? 'Issue' : 'Issues'} (Round {report.round}/{report.maxRounds})
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          <MarkdownMessage
+                            content={report.summary}
+                            className="text-[11px] text-foreground/90"
+                          />
+
+                          {report.issues.length > 0 && (
+                            <div className="space-y-1.5 pt-1">
+                              {report.issues.map((issue, iIdx) => (
+                                <div
+                                  key={iIdx}
+                                  className="rounded-lg bg-background/80 border border-border/70 p-2 text-[11px] space-y-1"
+                                >
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className={cn(
+                                      'uppercase text-[9px] font-bold px-1.5 py-0.5 rounded',
+                                      issue.severity === 'error'
+                                        ? 'bg-destructive/15 text-destructive'
+                                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    )}>
+                                      {issue.severity}
+                                    </span>
+                                    {issue.category && (
+                                      <span className="text-[10px] text-muted-foreground font-mono">
+                                        {issue.category}
+                                      </span>
+                                    )}
+                                    {issue.file && (
+                                      <button
+                                        type="button"
+                                        onClick={() => onOpenFile(issue.file!)}
+                                        className="text-[11px] font-mono text-primary hover:underline truncate"
+                                        title={`Open ${issue.file}`}
+                                      >
+                                        {issue.file}
+                                      </button>
+                                    )}
+                                  </div>
+                                  <p className="text-foreground leading-relaxed">{issue.description}</p>
+                                  {issue.suggestedFix && (
+                                    <p className="text-muted-foreground">Fix: {issue.suggestedFix}</p>
+                                  )}
+                                </div>
+                              ))}
+
+                              {!entry.isStreaming && sIdx === lastReviewIdx && (
+                                <button
+                                  type="button"
+                                  onClick={() => submitTurn({
+                                    prompt: `Please fix the remaining issues flagged by Advocatus Diaboli:\n${report.issues.map((iss, n) => `${n + 1}. ${iss.file ? `[${iss.file}] ` : ''}${iss.description}${iss.suggestedFix ? ` (${iss.suggestedFix})` : ''}`).join('\n')}`,
+                                    displayLabel: 'Fix remaining Advocatus Diaboli findings'
+                                  })}
+                                  disabled={isBusy}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition-colors"
+                                >
+                                  <Sparkles className="w-3 h-3" />
+                                  Ask Markus to Fix
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                }
+
+                // Intermediate draft/fix work step inside an Advocatus Diaboli loop:
+                // Never renders as a premature final chat message — shows live tools while working,
+                // collapses once the next phase starts, and dims once the final user message arrives.
+                const hasWriteTools = step.tools.some(isWriteTool)
+                const isDeferredDraftStep =
+                  step.kind === 'fix' ||
+                  (step.kind === 'work' && (hasReviewPipeline || (Boolean(entry.advocatusEnabled) && hasWriteTools)))
+
+                if (isDeferredDraftStep) {
+                  const isExpanded = expandedSteps[step.id] ?? isActiveStep
+                  const toolSummary = step.tools.length > 0
+                    ? ` · ${step.tools.length} ${step.tools.length === 1 ? 'tool' : 'tools'}`
+                    : ''
+                  return (
+                    <div
+                      key={step.id}
+                      className={cn(
+                        'rounded-lg border border-border/70 bg-background/50 overflow-hidden',
+                        dimIntermediateClass
+                      )}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setExpandedSteps(prev => ({ ...prev, [step.id]: !isExpanded }))}
+                        className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
                       >
-                        {tool.status === 'in_progress' ? (
+                        {isExpanded ? <ChevronDown className="w-3 h-3 flex-shrink-0" /> : <ChevronRight className="w-3 h-3 flex-shrink-0" />}
+                        {isActiveStep ? (
                           <Loader2 className="w-3 h-3 animate-spin text-primary flex-shrink-0" />
-                        ) : tool.status === 'failed' ? (
-                          <XCircle className="w-3 h-3 text-destructive flex-shrink-0" />
                         ) : (
                           <CheckCircle2 className="w-3 h-3 text-emerald-500 flex-shrink-0" />
                         )}
-                        <Wrench className="w-3 h-3 text-muted-foreground flex-shrink-0" />
-                        {formatted.badge && (
-                          <span className="text-[10px] px-1 py-0.5 rounded bg-primary/10 text-primary font-mono flex-shrink-0">
-                            {formatted.badge}
-                          </span>
-                        )}
-                        <span className="font-mono font-medium text-foreground flex-shrink-0">
-                          {formatted.name}
-                        </span>
-                        {summary && (
-                          <span className="text-muted-foreground truncate">{summary}</span>
-                        )}
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-
-              {/* Primary collaborator message (rendered Markdown) */}
-              {entry.text && (
-                <div className="rounded-xl border border-border/80 bg-background px-3 py-2.5">
-                  <MarkdownMessage content={entry.text} />
-                </div>
-              )}
-
-              {/* Hostile PR Reviewer Reports (Extra effort) */}
-              {entry.verifications && entry.verifications.map((report, idx) => (
-                <div
-                  key={`${entry.id}-v-${idx}`}
-                  className={cn(
-                    'rounded-xl border px-3 py-2.5 space-y-2',
-                    report.status === 'pass'
-                      ? 'border-emerald-500/30 bg-emerald-500/8'
-                      : report.status === 'dismissed'
-                        ? 'border-blue-500/30 bg-blue-500/8'
-                        : 'border-amber-500/40 bg-amber-500/8'
-                  )}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-[11px]">
-                      {report.status === 'pass' ? (
-                        <>
-                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                          <span className="text-emerald-700 dark:text-emerald-300">
-                            PR Review Approved (Round {report.round}/{report.maxRounds})
-                          </span>
-                        </>
-                      ) : report.status === 'dismissed' ? (
-                        <>
-                          <ShieldCheck className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                          <span className="text-blue-700 dark:text-blue-300">
-                            Review Concluded — No Useful Feedback Remaining (Round {report.round}/{report.maxRounds})
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <ShieldAlert className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
-                          <span className="text-amber-700 dark:text-amber-300">
-                            PR Reviewer Flagged {report.issues.length} {report.issues.length === 1 ? 'Issue' : 'Issues'} (Round {report.round}/{report.maxRounds})
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  <MarkdownMessage
-                    content={report.summary}
-                    className="text-[11px] text-foreground/90"
-                  />
-
-                  {report.issues.length > 0 && (
-                    <div className="space-y-1.5 pt-1">
-                      {report.issues.map((issue, iIdx) => (
-                        <div
-                          key={iIdx}
-                          className="rounded-lg bg-background/80 border border-border/70 p-2 text-[11px] space-y-1"
-                        >
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className={cn(
-                              'uppercase text-[9px] font-bold px-1.5 py-0.5 rounded',
-                              issue.severity === 'error'
-                                ? 'bg-destructive/15 text-destructive'
-                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                            )}>
-                              {issue.severity}
-                            </span>
-                            {issue.category && (
-                              <span className="text-[10px] text-muted-foreground font-mono">
-                                {issue.category}
-                              </span>
-                            )}
-                            {issue.file && (
-                              <button
-                                type="button"
-                                onClick={() => onOpenFile(issue.file!)}
-                                className="text-[11px] font-mono text-primary hover:underline truncate"
-                                title={`Open ${issue.file}`}
-                              >
-                                {issue.file}
-                              </button>
-                            )}
-                          </div>
-                          <p className="text-foreground leading-relaxed">{issue.description}</p>
-                          {issue.suggestedFix && (
-                            <p className="text-muted-foreground">Fix: {issue.suggestedFix}</p>
+                        <span className="font-medium text-foreground/85 truncate">{step.label}</span>
+                        {toolSummary && <span className="text-muted-foreground flex-shrink-0">{toolSummary}</span>}
+                      </button>
+                      {isExpanded && (
+                        <div className="px-2.5 pb-2.5 pt-1.5 space-y-2 border-t border-border/60">
+                          {step.thought && (
+                            <div className="text-[11px] text-muted-foreground whitespace-pre-wrap max-h-36 overflow-auto border-l-2 border-border pl-2">
+                              {step.thought}
+                            </div>
+                          )}
+                          {step.tools.length > 0 && renderToolList(step.tools)}
+                          {step.text && (
+                            <div className="text-[11px] text-muted-foreground">
+                              <MarkdownMessage content={step.text} className="text-[11px] text-muted-foreground" />
+                            </div>
                           )}
                         </div>
-                      ))}
-
-                      {!entry.isStreaming && idx === (entry.verifications?.length ?? 1) - 1 && (
-                        <button
-                          type="button"
-                          onClick={() => submitTurn({
-                            prompt: `Please fix the remaining issues flagged by the Verifier Subagent:\n${report.issues.map((iss, n) => `${n + 1}. ${iss.file ? `[${iss.file}] ` : ''}${iss.description}${iss.suggestedFix ? ` (${iss.suggestedFix})` : ''}`).join('\n')}`,
-                            displayLabel: 'Fix remaining verifier findings'
-                          })}
-                          disabled={isBusy}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40 transition-colors"
-                        >
-                          <Sparkles className="w-3 h-3" />
-                          Ask Markus to Fix
-                        </button>
                       )}
                     </div>
-                  )}
-                </div>
-              ))}
+                  )
+                }
+
+                // Primary user-facing message step (either read-only/standard turn OR the final post-Advocatus summary)
+                const thoughtKey = `${entry.id}-${step.id}`
+                const showThought = !!expandedThoughts[thoughtKey]
+                const isPostReviewFinal = step.kind === 'final'
+
+                return (
+                  <div key={step.id} className="space-y-2">
+                    {step.thought && (
+                      <div className={cn('rounded-lg border border-border/70 bg-background/60 overflow-hidden', dimIntermediateClass)}>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedThoughts(prev => ({ ...prev, [thoughtKey]: !prev[thoughtKey] }))}
+                          className="w-full flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+                        >
+                          {showThought ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                          <span>Reasoning</span>
+                        </button>
+                        {showThought && (
+                          <div className="px-2.5 pb-2 text-[11px] text-muted-foreground whitespace-pre-wrap border-t border-border/60 pt-1.5 max-h-48 overflow-auto">
+                            {step.thought}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {step.tools.length > 0 && (
+                      <div className={dimIntermediateClass}>
+                        {renderToolList(step.tools)}
+                      </div>
+                    )}
+
+                    {step.text && (
+                      <div
+                        className={cn(
+                          'rounded-xl border overflow-hidden transition-shadow',
+                          isPostReviewFinal
+                            ? 'border-primary/50 bg-card shadow-md ring-1 ring-primary/20'
+                            : 'border-primary/35 bg-card shadow-sm'
+                        )}
+                      >
+                        <div className="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-primary/15 bg-primary/8">
+                          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                            <Sparkles className="w-3 h-3 text-primary flex-shrink-0" />
+                            <span>Markus</span>
+                          </div>
+                          {isPostReviewFinal && lastReport && (
+                            <span
+                              className={cn(
+                                'inline-flex items-center gap-1 text-[10px] font-medium px-1.5 py-0.5 rounded-full',
+                                lastReport.status === 'pass'
+                                  ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                  : lastReport.status === 'dismissed'
+                                    ? 'bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                                    : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                              )}
+                            >
+                              {lastReport.status === 'pass' ? (
+                                <>
+                                  <ShieldCheck className="w-2.5 h-2.5" />
+                                  <span>Verified</span>
+                                </>
+                              ) : lastReport.status === 'dismissed' ? (
+                                <>
+                                  <ShieldCheck className="w-2.5 h-2.5" />
+                                  <span>Reviewed</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ShieldAlert className="w-2.5 h-2.5" />
+                                  <span>{lastReport.issues.length} open</span>
+                                </>
+                              )}
+                            </span>
+                          )}
+                        </div>
+                        <div className="px-3.5 py-2.5">
+                          <MarkdownMessage content={step.text} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           )
         })}
@@ -881,13 +1153,13 @@ export function CollaboratorPanel({
             type="button"
             onClick={onOpenSettings}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md hover:bg-accent hover:text-foreground transition-colors"
-            title="Configure Extra effort review aspects and MCP servers in Settings"
+            title="Configure Advocatus Diaboli review aspects and MCP servers in Settings"
           >
             <ShieldCheck className={cn('w-3 h-3', settings.autoVerify ? 'text-emerald-500' : 'text-muted-foreground')} />
             <span>
               {settings.autoVerify
-                ? `PR review (${(settings.extraEffortAspects ?? []).filter(a => a.enabled).length} checks)`
-                : 'Configure review'}
+                ? `Advocatus Diaboli (${(settings.extraEffortAspects ?? []).filter(a => a.enabled).length} checks)`
+                : 'Configure Advocatus Diaboli'}
             </span>
           </button>
           <span className="text-[10px]">Enter to send · Shift+Enter newline</span>

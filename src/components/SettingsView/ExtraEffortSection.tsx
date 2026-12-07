@@ -113,7 +113,7 @@ export function ExtraEffortSection({ aspects, onChange }: ExtraEffortSectionProp
             rows={2}
             value={instruction}
             onChange={e => setInstruction(e.target.value)}
-            placeholder="What should the hostile PR reviewer check for in the changes?"
+            placeholder="What should Advocatus Diaboli check for in the changes?"
             className={INPUT_CLASS}
           />
           <div className="flex items-center justify-end gap-1.5">

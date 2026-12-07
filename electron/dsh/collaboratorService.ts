@@ -23,6 +23,7 @@ import {
 } from './acpClient'
 import {
   buildCollaboratorPrompt,
+  buildFinalSummaryPrompt,
   buildFixPrompt,
   buildVerifierPrompt,
   parseCollaboratorDismissal,
@@ -422,8 +423,15 @@ export class CollaboratorService {
 
     try {
       // Pass 1: Primary Collaborator executes the request
-      this.setPhase('working', 1, maxRounds, 'Markus is working on your request...')
-      const collaboratorPrompt = buildCollaboratorPrompt(req)
+      this.setPhase(
+        'working',
+        1,
+        maxRounds,
+        shouldVerify
+          ? 'Markus drafting changes (Advocatus Diaboli active)...'
+          : 'Markus is working on your request...'
+      )
+      const collaboratorPrompt = buildCollaboratorPrompt({ ...req, verify: shouldVerify })
       const primaryResult = await this.client.prompt(this.primarySessionId, collaboratorPrompt)
       lastStopReason = primaryResult.stopReason
 
@@ -436,8 +444,9 @@ export class CollaboratorService {
         return
       }
 
-      // Extra effort: run the hostile clean-context PR reviewer ONLY when changes were actually made
+      // Advocatus Diaboli: run the hostile clean-context reviewer ONLY when changes were actually made
       const touchedFiles = Array.from(this.editedFilesThisTurn)
+      let fixRounds = 0
       if (shouldVerify && touchedFiles.length > 0) {
         for (let round = 1; round <= maxRounds; round++) {
           if (this.cancelled) break
@@ -449,7 +458,7 @@ export class CollaboratorService {
             'verifying',
             round,
             maxRounds,
-            `Hostile PR reviewer inspecting changes (round ${round}/${maxRounds})...`
+            `Advocatus Diaboli inspecting changes (round ${round}/${maxRounds})...`
           )
 
           const report = await this.runVerifierSubagent({
@@ -471,12 +480,13 @@ export class CollaboratorService {
             break
           }
 
-          // Feed hostile PR reviewer objections back to Markus: fix valid ones OR conclude no useful feedback remains
+          // Feed Advocatus Diaboli objections back to Markus: fix valid ones OR conclude no useful feedback remains
+          fixRounds += 1
           this.setPhase(
             'fixing',
             round,
             maxRounds,
-            `Markus addressing ${report.issues.length} review point${report.issues.length === 1 ? '' : 's'} (round ${round}/${maxRounds})...`
+            `Markus addressing ${report.issues.length} Advocatus Diaboli point${report.issues.length === 1 ? '' : 's'} (round ${round}/${maxRounds})...`
           )
           this.currentPrimaryText = ''
           const fixResult = await this.client.prompt(this.primarySessionId, buildFixPrompt(report))
@@ -500,6 +510,21 @@ export class CollaboratorService {
             this.emit({ type: 'verification_result', report: dismissedReport })
             break
           }
+        }
+
+        // Only after all edits and Advocatus Diaboli rounds finish, let Markus compose the final user-facing message
+        if (!this.cancelled && lastStopReason !== 'cancelled') {
+          this.setPhase('summarizing', undefined, undefined, 'Markus drafting final response...')
+          this.currentPrimaryText = ''
+          const summaryResult = await this.client.prompt(
+            this.primarySessionId,
+            buildFinalSummaryPrompt({
+              editedFiles: Array.from(this.editedFilesThisTurn),
+              lastReport,
+              fixRounds
+            })
+          )
+          lastStopReason = summaryResult.stopReason
         }
       }
 
@@ -713,8 +738,8 @@ export class CollaboratorService {
     const meta = this.toolMetaById.get(params.toolCall.toolCallId)
     const toolName = meta?.title || 'tool'
 
-    // Verifier subagent is read-only: allow read/search tools automatically, reject writes
-    if (isVerifier) {
+    // Verifier subagent and final-summary phase are strictly read-only: allow read/search tools, reject writes
+    if (isVerifier || this.phase === 'summarizing') {
       if (READ_ONLY_TOOL_PATTERN.test(toolName) && !WRITE_TOOL_NAME_PATTERN.test(toolName)) {
         return { outcome: { outcome: 'selected', optionId: 'allow-once' } }
       }

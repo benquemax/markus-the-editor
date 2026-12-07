@@ -163,7 +163,7 @@ export function SettingsView({
           <div>
             <h2 className="text-sm font-semibold text-foreground">Settings</h2>
             <p className="text-xs text-muted-foreground mt-0.5">
-              Customize appearance, DSH runtime, Extra effort review, and MCP servers
+              Customize appearance, DSH runtime, Advocatus Diaboli review, and MCP servers
             </p>
           </div>
           <button
@@ -317,7 +317,7 @@ export function SettingsView({
               </div>
             )}
 
-            {/* Extra effort (Hostile PR Reviewer) */}
+            {/* Advocatus Diaboli (Hostile Clean-Context Reviewer) */}
             <label className="flex items-start gap-2.5 cursor-pointer pt-1">
               <input
                 type="checkbox"
@@ -326,7 +326,7 @@ export function SettingsView({
                 className="mt-0.5 accent-primary"
               />
               <div>
-                <div className="text-xs font-medium text-foreground">Extra effort (Hostile PR Reviewer)</div>
+                <div className="text-xs font-medium text-foreground">Advocatus Diaboli</div>
                 <div className="text-[11px] text-muted-foreground">
                   After file edits, spawns a clean-context hostile reviewer scoped only to your changes until approved or Markus concludes no useful feedback remains
                 </div>

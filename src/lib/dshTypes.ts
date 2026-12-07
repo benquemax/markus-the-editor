@@ -180,7 +180,7 @@ export interface DshPermissionRequest {
   options: Array<{ optionId: string; name: string; kind: string }>
 }
 
-export type CollaboratorPhase = 'idle' | 'working' | 'verifying' | 'fixing'
+export type CollaboratorPhase = 'idle' | 'working' | 'verifying' | 'fixing' | 'summarizing'
 
 export type DshStreamEvent =
   | { type: 'status'; status: DshStatus }

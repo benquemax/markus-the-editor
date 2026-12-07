@@ -8,18 +8,45 @@ import { describe, it, expect } from 'vitest'
 import {
   MARKUS_HARNESS_INSTRUCTIONS,
   buildCollaboratorPrompt,
+  buildFinalSummaryPrompt,
   buildVerifierPrompt,
   buildFixPrompt,
   parseCollaboratorDismissal,
   parseVerificationReport
 } from './verifier'
 
-describe('dsh hostile PR reviewer & Markus harness instructions', () => {
+describe('dsh Advocatus Diaboli reviewer & Markus harness instructions', () => {
   it('identifies the collaborator as Markus and describes its live editor environment', () => {
     expect(MARKUS_HARNESS_INSTRUCTIONS).toContain('Your name is **Markus**')
     expect(MARKUS_HARNESS_INSTRUCTIONS).toContain('AGENTS.md')
-    expect(MARKUS_HARNESS_INSTRUCTIONS).toContain('Extra effort')
+    expect(MARKUS_HARNESS_INSTRUCTIONS).toContain('Advocatus Diaboli')
     expect(MARKUS_HARNESS_INSTRUCTIONS).toContain('<!-- COMMENT:')
+  })
+
+  it('instructs Markus to defer the final user summary when Advocatus Diaboli is enabled', () => {
+    const prompt = buildCollaboratorPrompt({
+      prompt: 'Update docs/guide.md',
+      cwd: '/repo',
+      verify: true
+    })
+    expect(prompt).toContain('Advocatus Diaboli review is ENABLED')
+    expect(prompt).toContain('do NOT write a full final reply to the user yet')
+
+    const summaryPrompt = buildFinalSummaryPrompt({
+      editedFiles: ['docs/guide.md'],
+      fixRounds: 1,
+      lastReport: {
+        round: 2,
+        maxRounds: 2,
+        status: 'pass',
+        summary: 'All issues resolved.',
+        issues: [],
+        rawText: ''
+      }
+    })
+    expect(summaryPrompt).toContain('docs/guide.md')
+    expect(summaryPrompt).toContain('1 fix round applied')
+    expect(summaryPrompt).toContain('Do NOT make any further file edits')
   })
 
   it('includes live activeDocumentComments (including unsaved notice) on normal chat prompts', () => {

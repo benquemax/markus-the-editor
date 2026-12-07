@@ -254,7 +254,7 @@ export class DshAcpClient {
       this.request('initialize', {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'markus-the-editor', version: '0.12.0' }
+        clientInfo: { name: 'markus-the-editor', version: '0.12.1' }
       }),
       spawnErrorPromise
     ])) as AcpInitializeResult
