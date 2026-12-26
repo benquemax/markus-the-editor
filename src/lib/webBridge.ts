@@ -427,13 +427,13 @@ export function createWebBridge(): ElectronAPI {
   const binaryOpenedListeners = new Set<(data: { data: string; filePath: string }) => void>()
   const newListeners = new Set<() => void>()
   const externalChangeListeners = new Set<(data: ExternalChangeEvent) => void>()
-  const dirChangedListeners = new Set<() => void>()
+  const dirChangedListeners = new Set<(data?: { dirPath?: string }) => void>()
   const openFolderListeners = new Set<(data: { path: string }) => void>()
 
   const noopUnsub = () => () => {}
 
-  const emitDirChanged = () => {
-    dirChangedListeners.forEach(fn => fn())
+  const emitDirChanged = (dirPath?: string) => {
+    dirChangedListeners.forEach(fn => fn(dirPath ? { dirPath } : undefined))
   }
 
   const emitExternalChange = (event: ExternalChangeEvent) => {
@@ -873,6 +873,10 @@ export function createWebBridge(): ElectronAPI {
       },
 
       getCurrentPath: async () => currentFilePath,
+      setCurrentPath: async (rawPath: string | null) => {
+        currentFilePath = rawPath ? normalizePath(rawPath) : null
+        return { success: true }
+      },
 
       watch: async (rawPath: string) => {
         const filePath = normalizePath(rawPath)
@@ -962,13 +966,50 @@ export function createWebBridge(): ElectronAPI {
       stashPop: async () => ({ success: false, error: 'Git is only available in the desktop app' }),
       fetch: async () => ({ success: false, error: 'Git is only available in the desktop app' }),
       pushWithConflictHandling: async () => ({ success: false, hasConflicts: false, error: 'Git is only available in the desktop app' }),
-      showFile: async () => ({ success: true, content: null }),
+      showFile: async (targetPath: string) => {
+        const defaults = createDefaultVfs()
+        const norm = normalizePath(targetPath)
+        const baseline = defaults[norm]
+        if (baseline && baseline.type === 'file' && !baseline.binary) {
+          return { success: true, content: baseline.content ?? '' }
+        }
+        return { success: true, content: null }
+      },
       getConfig: async () => null,
       getCollaborators: async () => [],
       pullWithConflictDetection: async () => ({ success: false, hasConflicts: false, error: 'Git is only available in the desktop app' }),
       readCurrentFile: async () => ({ success: false, error: 'Git is only available in the desktop app' }),
       writeResolution: async () => ({ success: false, error: 'Git is only available in the desktop app' }),
       abortMerge: async () => ({ success: false, error: 'Git is only available in the desktop app' })
+    },
+
+    ssh: {
+      listHosts: async () => {
+        try {
+          const res = await fetch('/api/ssh/hosts')
+          if (res.ok) return await res.json()
+        } catch {
+          // Pure static web build without local dev middleware
+        }
+        return { success: true, hosts: [] }
+      },
+      connectFolder: async (input: { spec?: string; host?: string; user?: string; port?: number; path?: string }) => {
+        try {
+          const res = await fetch('/api/ssh/connect', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(input)
+          })
+          const payload = await res.json().catch(() => null)
+          if (payload && typeof payload === 'object') return payload
+        } catch {
+          // Pure static web build without local dev middleware
+        }
+        return {
+          success: false,
+          error: 'Remote SSH folders require the Markus desktop app (Electron).'
+        }
+      }
     },
 
     ai: {
@@ -1139,7 +1180,7 @@ export function createWebBridge(): ElectronAPI {
       copyFile: async () => ({ success: false, error: 'File copy is only available in the desktop app' }),
       watchDirectory: async () => ({ success: true }),
       unwatchDirectory: async () => ({ success: true }),
-      onDirectoryChanged: (cb: () => void) => {
+      onDirectoryChanged: (cb: (data?: { dirPath?: string }) => void) => {
         dirChangedListeners.add(cb)
         return () => { dirChangedListeners.delete(cb) }
       },

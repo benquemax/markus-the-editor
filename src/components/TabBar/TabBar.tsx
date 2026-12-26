@@ -14,10 +14,11 @@ import {
   PanelLeft, PanelLeftClose, PanelTop, PanelTopClose,
   Code2, Sun, Moon, Monitor, Terminal, Settings, Search,
   Save, Menu, FolderOpen, FilePlus2, Download, Upload, Globe,
-  MessageSquare, Tag, Sparkles
+  MessageSquare, Tag, Sparkles, GitCompareArrows, Server
 } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { FileType } from '../../lib/fileTypes'
+import { parseRemoteUri } from '../../lib/remotePath'
 import type { Tab } from './tabUtils'
 
 export type ThemeMode = 'light' | 'dark' | 'system'
@@ -43,6 +44,10 @@ interface TabBarProps {
   onSaveAs?: () => void
   onOpenFile?: () => void
   onOpenFolder?: () => void
+  onOpenRemoteFolder?: () => void
+  canToggleDiff?: boolean
+  showDiff?: boolean
+  onToggleDiff?: () => void
   onOpenCommandPalette?: () => void
   onOpenSettings?: () => void
   showTerminal?: boolean
@@ -96,6 +101,10 @@ export function TabBar({
   onSaveAs,
   onOpenFile,
   onOpenFolder,
+  onOpenRemoteFolder,
+  canToggleDiff,
+  showDiff,
+  onToggleDiff,
   onOpenCommandPalette,
   onOpenSettings,
   showTerminal,
@@ -165,6 +174,11 @@ export function TabBar({
                 <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onOpenFolder}>
                   <span className="flex items-center gap-2"><FolderOpen className="w-3.5 h-3.5 text-muted-foreground" />Open Folder...</span>
                   <kbd className="text-[10px] text-muted-foreground">Ctrl+Shift+A</kbd>
+                </DropdownMenu.Item>
+              )}
+              {onOpenRemoteFolder && (
+                <DropdownMenu.Item className={MENU_ITEM_CLASS} onSelect={onOpenRemoteFolder}>
+                  <span className="flex items-center gap-2"><Server className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />Open Remote Folder (SSH)...</span>
                 </DropdownMenu.Item>
               )}
               <DropdownMenu.Separator className="h-px bg-border my-1" />
@@ -273,19 +287,25 @@ export function TabBar({
         {tabs.map(tab => {
           const { Icon, color } = getFileTypeMeta(tab.fileType)
           const isActive = activeTabId === tab.id
+          const remoteInfo = parseRemoteUri(tab.filePath)
           return (
             <div
               key={tab.id}
               onClick={() => onTabClick(tab.id)}
-              title={tab.filePath || tab.title}
+              title={remoteInfo ? `${remoteInfo.hostLabel}:${remoteInfo.remotePath}` : (tab.filePath || tab.title)}
               className={cn(
-                'group flex items-center gap-1.5 pl-2.5 pr-1.5 h-7 rounded-md cursor-pointer min-w-0 max-w-[180px] transition-all text-xs flex-shrink-0',
+                'group flex items-center gap-1.5 pl-2.5 pr-1.5 h-7 rounded-md cursor-pointer min-w-0 max-w-[200px] transition-all text-xs flex-shrink-0',
                 isActive
                   ? 'bg-background text-foreground shadow-sm ring-1 ring-border/80 font-medium'
                   : 'text-muted-foreground hover:text-foreground hover:bg-accent/60'
               )}
             >
               <Icon className={cn('w-3.5 h-3.5 flex-shrink-0', isActive ? color : 'text-muted-foreground/80')} />
+              {remoteInfo && (
+                <span title={`Remote SSH: ${remoteInfo.hostLabel}`} className="flex-shrink-0">
+                  <Server className="w-2.5 h-2.5 text-blue-500 dark:text-blue-400" />
+                </span>
+              )}
               <span className={cn('truncate', tab.isDirty && 'italic')}>
                 {tab.title}
               </span>
@@ -327,6 +347,23 @@ export function TabBar({
 
       {/* Right utility actions */}
       <div className="flex items-center gap-1 flex-shrink-0 pl-1">
+        {onToggleDiff && (canToggleDiff || showDiff) && (
+          <button
+            onClick={onToggleDiff}
+            className={cn(
+              'flex items-center gap-1 px-2 h-7 rounded-md text-xs font-medium transition-colors',
+              showDiff
+                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 ring-1 ring-amber-500/30'
+                : 'text-muted-foreground hover:text-foreground hover:bg-accent/70'
+            )}
+            title="Toggle editable Diff view (HEAD vs Working Copy) (Ctrl+Alt+D)"
+            data-testid="toolbar-diff-toggle"
+          >
+            <GitCompareArrows className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Diff</span>
+          </button>
+        )}
+
         {onSave && (
           <button
             onClick={onSave}

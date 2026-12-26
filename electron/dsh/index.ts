@@ -75,12 +75,16 @@ export function setupDshHandlers(
 
   ipcMain.handle('dsh:prompt', async (_, req: CollaboratorTurnRequest) => {
     // Run asynchronously so streaming events flow via `dsh:event` without blocking invoke
-    void svc.runTurn(req)
+    void svc.runTurn(req).catch((err) => {
+      console.error('[DSH] runTurn error:', err)
+    })
     return { success: true }
   })
 
   ipcMain.handle('dsh:verifyNow', async (_, params: { cwd: string; activeFilePath?: string | null; comments?: CollaboratorTurnRequest['comments'] }) => {
-    void svc.verifyWorkspaceNow(params)
+    void svc.verifyWorkspaceNow(params).catch((err) => {
+      console.error('[DSH] verifyWorkspaceNow error:', err)
+    })
     return { success: true }
   })
 

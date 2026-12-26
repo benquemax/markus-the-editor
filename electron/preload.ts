@@ -45,6 +45,7 @@ export interface ElectronAPI {
     openPath: (path: string) => Promise<{ success: boolean; error?: string }>
     readBinary: (path: string) => Promise<{ success: boolean; data?: string; error?: string }>
     getCurrentPath: () => Promise<string | null>
+    setCurrentPath: (filePath: string | null) => Promise<{ success: boolean }>
     watch: (filePath: string) => Promise<{ success: boolean }>
     unwatch: (filePath: string) => Promise<{ success: boolean }>
     onNew: (callback: () => void) => () => void
@@ -66,46 +67,66 @@ export interface ElectronAPI {
     set: (key: string, value: unknown) => Promise<void>
   }
   git: {
-    isRepo: () => Promise<boolean>
+    isRepo: (repoPath?: string) => Promise<boolean>
     isRepoAtPath: (folderPath: string) => Promise<boolean>
-    status: () => Promise<{
+    status: (repoPath?: string) => Promise<{
       current: string | null
       tracking: string | null
       files: Array<{ path: string; index: string; working_dir: string }>
       ahead: number
       behind: number
-    }>
-    branches: () => Promise<{
+    } | null>
+    branches: (repoPath?: string) => Promise<{
       all: string[]
       current: string
-    }>
-    checkout: (branch: string) => Promise<{ success: boolean; error?: string }>
-    pull: () => Promise<{ success: boolean; error?: string }>
-    commit: (message: string) => Promise<{ success: boolean; error?: string }>
-    push: () => Promise<{ success: boolean; error?: string }>
-    add: (files: string[]) => Promise<{ success: boolean; error?: string }>
-    addAll: () => Promise<{ success: boolean; error?: string }>
-    stash: () => Promise<{ success: boolean; error?: string }>
-    stashPop: () => Promise<{ success: boolean; error?: string }>
-    fetch: () => Promise<{ success: boolean; error?: string }>
-    pushWithConflictHandling: () => Promise<{
+    } | null>
+    checkout: (branch: string, repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    pull: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    commit: (message: string, repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    push: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    add: (files: string[], repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    addAll: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    stash: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    stashPop: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    fetch: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+    pushWithConflictHandling: (repoPath?: string) => Promise<{
       success: boolean
       content?: string
       hasConflicts: boolean
       error?: string
     }>
     showFile: (filePath: string) => Promise<{ success: boolean; content?: string | null; error?: string }>
-    getConfig: (key: string) => Promise<string | null>
-    getCollaborators: () => Promise<string[]>
-    pullWithConflictDetection: () => Promise<{
+    getConfig: (key: string, repoPath?: string) => Promise<string | null>
+    getCollaborators: (repoPath?: string) => Promise<string[]>
+    pullWithConflictDetection: (repoPath?: string) => Promise<{
       success: boolean
       content?: string
       hasConflicts: boolean
       error?: string
     }>
-    readCurrentFile: () => Promise<{ success: boolean; content?: string; error?: string }>
-    writeResolution: (content: string) => Promise<{ success: boolean; error?: string }>
-    abortMerge: () => Promise<{ success: boolean; error?: string }>
+    readCurrentFile: (filePath?: string) => Promise<{ success: boolean; content?: string; error?: string }>
+    writeResolution: (content: string, filePath?: string) => Promise<{ success: boolean; error?: string }>
+    abortMerge: (repoPath?: string) => Promise<{ success: boolean; error?: string }>
+  }
+  ssh: {
+    listHosts: () => Promise<{
+      success: boolean
+      hosts: Array<{ alias: string; hostName?: string; user?: string; port?: number }>
+      error?: string
+    }>
+    connectFolder: (input: {
+      spec?: string
+      host?: string
+      user?: string
+      port?: number
+      path?: string
+    }) => Promise<{
+      success: boolean
+      path?: string
+      isGitRepo?: boolean
+      gitRoot?: string | null
+      error?: string
+    }>
   }
   ai: {
     getSettings: () => Promise<{
@@ -163,8 +184,8 @@ export interface ElectronAPI {
     listFiles: (dirPath: string) => Promise<{ success: boolean; files?: string[]; error?: string }>
     copyFile: (sourcePath: string, destPath: string) => Promise<{ success: boolean; path?: string; error?: string }>
     watchDirectory: (path: string) => Promise<{ success: boolean; error?: string }>
-    unwatchDirectory: () => Promise<{ success: boolean; error?: string }>
-    onDirectoryChanged: (callback: () => void) => () => void
+    unwatchDirectory: (path?: string) => Promise<{ success: boolean; error?: string }>
+    onDirectoryChanged: (callback: (data?: { dirPath?: string }) => void) => () => void
     onOpenFolder: (callback: (data: { path: string }) => void) => () => void
   }
   workspace: {
@@ -227,6 +248,7 @@ const api: ElectronAPI = {
     openPath: (path) => ipcRenderer.invoke('file:openPath', path),
     readBinary: (path) => ipcRenderer.invoke('file:readBinary', path),
     getCurrentPath: () => ipcRenderer.invoke('file:getCurrentPath'),
+    setCurrentPath: (filePath) => ipcRenderer.invoke('file:setCurrentPath', filePath),
     watch: (filePath) => ipcRenderer.invoke('file:watch', filePath),
     unwatch: (filePath) => ipcRenderer.invoke('file:unwatch', filePath),
     onNew: (callback) => {
@@ -263,27 +285,31 @@ const api: ElectronAPI = {
     set: (key, value) => ipcRenderer.invoke('store:set', key, value)
   },
   git: {
-    isRepo: () => ipcRenderer.invoke('git:isRepo'),
+    isRepo: (repoPath) => ipcRenderer.invoke('git:isRepo', repoPath),
     isRepoAtPath: (folderPath) => ipcRenderer.invoke('git:isRepoAtPath', folderPath),
-    status: () => ipcRenderer.invoke('git:status'),
-    branches: () => ipcRenderer.invoke('git:branches'),
-    checkout: (branch) => ipcRenderer.invoke('git:checkout', branch),
-    pull: () => ipcRenderer.invoke('git:pull'),
-    commit: (message) => ipcRenderer.invoke('git:commit', message),
-    push: () => ipcRenderer.invoke('git:push'),
-    add: (files) => ipcRenderer.invoke('git:add', files),
-    addAll: () => ipcRenderer.invoke('git:addAll'),
-    stash: () => ipcRenderer.invoke('git:stash'),
-    stashPop: () => ipcRenderer.invoke('git:stashPop'),
-    fetch: () => ipcRenderer.invoke('git:fetch'),
-    pushWithConflictHandling: () => ipcRenderer.invoke('git:pushWithConflictHandling'),
-    pullWithConflictDetection: () => ipcRenderer.invoke('git:pullWithConflictDetection'),
-    readCurrentFile: () => ipcRenderer.invoke('git:readCurrentFile'),
-    writeResolution: (content) => ipcRenderer.invoke('git:writeResolution', content),
-    abortMerge: () => ipcRenderer.invoke('git:abortMerge'),
+    status: (repoPath) => ipcRenderer.invoke('git:status', repoPath),
+    branches: (repoPath) => ipcRenderer.invoke('git:branches', repoPath),
+    checkout: (branch, repoPath) => ipcRenderer.invoke('git:checkout', branch, repoPath),
+    pull: (repoPath) => ipcRenderer.invoke('git:pull', repoPath),
+    commit: (message, repoPath) => ipcRenderer.invoke('git:commit', message, repoPath),
+    push: (repoPath) => ipcRenderer.invoke('git:push', repoPath),
+    add: (files, repoPath) => ipcRenderer.invoke('git:add', files, repoPath),
+    addAll: (repoPath) => ipcRenderer.invoke('git:addAll', repoPath),
+    stash: (repoPath) => ipcRenderer.invoke('git:stash', repoPath),
+    stashPop: (repoPath) => ipcRenderer.invoke('git:stashPop', repoPath),
+    fetch: (repoPath) => ipcRenderer.invoke('git:fetch', repoPath),
+    pushWithConflictHandling: (repoPath) => ipcRenderer.invoke('git:pushWithConflictHandling', repoPath),
+    pullWithConflictDetection: (repoPath) => ipcRenderer.invoke('git:pullWithConflictDetection', repoPath),
+    readCurrentFile: (filePath) => ipcRenderer.invoke('git:readCurrentFile', filePath),
+    writeResolution: (content, filePath) => ipcRenderer.invoke('git:writeResolution', content, filePath),
+    abortMerge: (repoPath) => ipcRenderer.invoke('git:abortMerge', repoPath),
     showFile: (filePath) => ipcRenderer.invoke('git:showFile', filePath),
-    getConfig: (key) => ipcRenderer.invoke('git:getConfig', key),
-    getCollaborators: () => ipcRenderer.invoke('git:getCollaborators')
+    getConfig: (key, repoPath) => ipcRenderer.invoke('git:getConfig', key, repoPath),
+    getCollaborators: (repoPath) => ipcRenderer.invoke('git:getCollaborators', repoPath)
+  },
+  ssh: {
+    listHosts: () => ipcRenderer.invoke('ssh:listHosts'),
+    connectFolder: (input) => ipcRenderer.invoke('ssh:connectFolder', input)
   },
   ai: {
     getSettings: () => ipcRenderer.invoke('ai:getSettings'),
@@ -362,9 +388,9 @@ const api: ElectronAPI = {
     listFiles: (dirPath) => ipcRenderer.invoke('explorer:listFiles', dirPath),
     copyFile: (sourcePath, destPath) => ipcRenderer.invoke('explorer:copyFile', sourcePath, destPath),
     watchDirectory: (path) => ipcRenderer.invoke('explorer:watchDirectory', path),
-    unwatchDirectory: () => ipcRenderer.invoke('explorer:unwatchDirectory'),
+    unwatchDirectory: (path) => ipcRenderer.invoke('explorer:unwatchDirectory', path),
     onDirectoryChanged: (callback) => {
-      const handler = () => callback()
+      const handler = (_: unknown, data?: { dirPath?: string }) => callback(data)
       ipcRenderer.on('explorer:directoryChanged', handler)
       return () => ipcRenderer.removeListener('explorer:directoryChanged', handler)
     },

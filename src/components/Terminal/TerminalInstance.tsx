@@ -26,6 +26,7 @@ export function TerminalInstance({ visible, cwd, onExit, onReady }: TerminalInst
   const terminalRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
   const mountedRef = useRef(false)
+  const startedRef = useRef(false)
 
   // Stable callback for writing PTY data to the xterm instance
   const handlePtyData = useCallback((data: string) => {
@@ -75,11 +76,9 @@ export function TerminalInstance({ visible, cwd, onExit, onReady }: TerminalInst
     // the quake terminal's see-through effect. The default canvas
     // renderer handles transparency correctly.
 
-    // Fit first so we know the real dimensions, then spawn the PTY
-    // at that size. This prevents the doubled-prompt issue where
-    // the shell renders at 80 cols then immediately gets resized.
-    fitAddon.fit()
-    start(term.cols, term.rows)
+    // PTY startup is deferred until the terminal first becomes visible so
+    // workspaces loaded asynchronously at boot (including Remote SSH folders)
+    // spawn directly in the right directory with real fitted dimensions.
 
     // Handle Ctrl+Shift+C/V for copy/paste — xterm.js swallows all
     // keyboard input by default, so we intercept these before they
@@ -161,21 +160,24 @@ export function TerminalInstance({ visible, cwd, onExit, onReady }: TerminalInst
     return () => {
       term.dispose()
       mountedRef.current = false
+      startedRef.current = false
     }
     // write and onReady are stable refs, only mount once
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // Refit terminal when its container size changes (quake panel resize,
-  // window resize, or visibility toggle). ResizeObserver catches all of
-  // these — no need for separate window resize listener.
+  // Refit terminal (and lazily spawn the PTY on first reveal) when visible or resized.
   useEffect(() => {
     if (!visible || !fitAddonRef.current || !terminalRef.current || !containerRef.current) return
 
     const doFit = () => {
       fitAddonRef.current?.fit()
       const term = terminalRef.current
-      if (term) {
+      if (!term) return
+      if (!startedRef.current) {
+        startedRef.current = true
+        start(term.cols, term.rows)
+      } else {
         resize(term.cols, term.rows)
       }
     }
@@ -190,7 +192,7 @@ export function TerminalInstance({ visible, cwd, onExit, onReady }: TerminalInst
       clearTimeout(timer)
       observer.disconnect()
     }
-  }, [visible, resize])
+  }, [visible, resize, start])
 
   return (
     <div

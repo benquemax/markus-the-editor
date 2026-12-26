@@ -11,6 +11,8 @@ import * as pty from 'node-pty'
 import * as fs from 'fs'
 import * as os from 'os'
 import { getVcatEnv } from './vcatPath'
+import { isRemotePath, requireValidRemotePath, shellQuote } from '../ssh/remotePath'
+import { buildSshArgs, wrapPosixCommand } from '../ssh/sshClient'
 
 interface ManagedTerminal {
   pty: pty.IPty
@@ -45,17 +47,31 @@ export function createTerminal(
       : process.env.PATH
   } as Record<string, string>
 
-  // node-pty throws posix_spawnp failed if cwd doesn't exist on disk.
-  // Fall back to home directory so the terminal still opens rather than crashing.
-  const safeCwd = cwd && fs.existsSync(cwd) ? cwd : os.homedir()
-
-  const terminal = pty.spawn(shell, [], {
-    name: 'xterm-256color',
-    cols,
-    rows,
-    cwd: safeCwd,
-    env
-  })
+  // Remote SSH workspace: launch an interactive login shell directly on the remote host
+  // wrapped via `/bin/sh` so non-POSIX login shells (fish/csh/tcsh) still cd & exec cleanly
+  const remoteParts = isRemotePath(cwd) ? requireValidRemotePath(cwd) : null
+  const terminal = remoteParts
+    ? pty.spawn(
+        'ssh',
+        [
+          ...buildSshArgs(remoteParts, { tty: true }),
+          wrapPosixCommand(`cd -- ${shellQuote(remoteParts.remotePath)} && exec "\${SHELL:-/bin/sh}" -l`)
+        ],
+        {
+          name: 'xterm-256color',
+          cols,
+          rows,
+          cwd: os.homedir(),
+          env
+        }
+      )
+    : pty.spawn(shell, [], {
+        name: 'xterm-256color',
+        cols,
+        rows,
+        cwd: cwd && fs.existsSync(cwd) ? cwd : os.homedir(),
+        env
+      })
 
   terminal.onData((data: string) => onData(data))
   terminal.onExit(({ exitCode }) => {

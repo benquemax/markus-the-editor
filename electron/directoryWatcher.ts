@@ -1,66 +1,73 @@
 /**
- * Directory Watcher
+ * Multi-Directory Watcher
  *
- * Watches a directory recursively for changes and notifies the renderer process.
- * Uses chokidar for efficient cross-platform file watching.
- * Debounces change events to avoid overwhelming the renderer with rapid updates.
+ * Watches multiple local AND remote SSH workspace folders simultaneously
+ * (`Map<dirPath, ...>`) without folders clobbering each other's watchers.
+ * Emits `{ dirPath }` on `explorer:directoryChanged` so only the affected
+ * `FolderPanel` refreshes.
  */
 
 import chokidar, { FSWatcher } from 'chokidar'
 import { BrowserWindow, IpcMain } from 'electron'
+import { isRemotePath } from './ssh/remotePath'
+import {
+  watchRemoteDirectory,
+  unwatchRemoteDirectory,
+  stopRemoteDirectoryWatcher
+} from './ssh/sshWatcher'
 
-let watcher: FSWatcher | null = null
-let currentPath: string | null = null
-let debounceTimer: NodeJS.Timeout | null = null
+interface LocalDirWatcher {
+  watcher: FSWatcher
+  debounceTimer: NodeJS.Timeout | null
+}
 
+const localWatchers = new Map<string, LocalDirWatcher>()
 const DEBOUNCE_DELAY = 300
 
 /**
- * Starts watching a directory for changes.
- * Only one directory can be watched at a time.
+ * Starts watching a local or remote SSH directory for changes.
+ * Safe to call for multiple directories simultaneously.
  */
 export function watchDirectory(dirPath: string, window: BrowserWindow) {
-  // Stop existing watcher if watching a different directory
-  if (watcher && currentPath !== dirPath) {
-    stopDirectoryWatcher()
-  }
+  if (!dirPath) return
 
-  // Already watching this directory
-  if (currentPath === dirPath && watcher) {
+  if (isRemotePath(dirPath)) {
+    watchRemoteDirectory(dirPath, window)
     return
   }
 
-  currentPath = dirPath
+  if (localWatchers.has(dirPath)) {
+    return
+  }
 
-  watcher = chokidar.watch(dirPath, {
+  const watcher = chokidar.watch(dirPath, {
     persistent: true,
     ignoreInitial: true,
-    // Ignore hidden files, node_modules, and .git
     ignored: [
       /(^|[/\\])\../,
       '**/node_modules/**',
       '**/.git/**'
     ],
-    // Wait for files to be fully written before emitting
     awaitWriteFinish: {
       stabilityThreshold: 200,
       pollInterval: 100
     },
-    // Don't watch too deep to avoid performance issues
     depth: 10
   })
 
+  const entry: LocalDirWatcher = { watcher, debounceTimer: null }
+  localWatchers.set(dirPath, entry)
+
   const notifyChange = () => {
-    // Debounce to batch rapid changes
-    if (debounceTimer) {
-      clearTimeout(debounceTimer)
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer)
     }
 
-    debounceTimer = setTimeout(() => {
+    entry.debounceTimer = setTimeout(() => {
       if (window && !window.isDestroyed()) {
-        window.webContents.send('explorer:directoryChanged')
+        window.webContents.send('explorer:directoryChanged', { dirPath })
       }
-      debounceTimer = null
+      entry.debounceTimer = null
     }, DEBOUNCE_DELAY)
   }
 
@@ -68,23 +75,43 @@ export function watchDirectory(dirPath: string, window: BrowserWindow) {
   watcher.on('unlink', notifyChange)
   watcher.on('addDir', notifyChange)
   watcher.on('unlinkDir', notifyChange)
-  // Note: We don't watch for 'change' (file content changes) as it would be too noisy
-  // and the file explorer only cares about structure changes
 }
 
 /**
- * Stops watching the current directory.
+ * Stops watching a single directory (or all directories when `dirPath` is omitted).
  */
-export function stopDirectoryWatcher() {
-  if (debounceTimer) {
-    clearTimeout(debounceTimer)
-    debounceTimer = null
+export function unwatchDirectory(dirPath?: string) {
+  if (!dirPath) {
+    stopDirectoryWatcher()
+    return
   }
 
-  if (watcher) {
-    watcher.close()
-    watcher = null
-    currentPath = null
+  if (isRemotePath(dirPath)) {
+    unwatchRemoteDirectory(dirPath)
+    return
+  }
+
+  const entry = localWatchers.get(dirPath)
+  if (!entry) return
+  if (entry.debounceTimer) {
+    clearTimeout(entry.debounceTimer)
+  }
+  void entry.watcher.close()
+  localWatchers.delete(dirPath)
+}
+
+/**
+ * Stops watching all local and remote directories.
+ */
+export function stopDirectoryWatcher() {
+  stopRemoteDirectoryWatcher()
+
+  for (const [dirPath, entry] of Array.from(localWatchers.entries())) {
+    if (entry.debounceTimer) {
+      clearTimeout(entry.debounceTimer)
+    }
+    void entry.watcher.close()
+    localWatchers.delete(dirPath)
   }
 }
 
@@ -100,8 +127,8 @@ export function setupDirectoryWatcherHandlers(ipcMain: IpcMain, getMainWindow: (
     return { success: true }
   })
 
-  ipcMain.handle('explorer:unwatchDirectory', async () => {
-    stopDirectoryWatcher()
+  ipcMain.handle('explorer:unwatchDirectory', async (_, dirPath?: string) => {
+    unwatchDirectory(dirPath)
     return { success: true }
   })
 }

@@ -13,6 +13,7 @@ import { GripHorizontal } from 'lucide-react'
 import { cn } from '../../lib/utils'
 import { TerminalTabs, TerminalTab } from './TerminalTabs'
 import { TerminalInstance } from './TerminalInstance'
+import { parseRemoteUri } from '../../lib/remotePath'
 
 interface QuakeTerminalProps {
   visible: boolean
@@ -28,19 +29,33 @@ interface QuakeTerminalProps {
 
 let tabCounter = 0
 
-function createTab(): TerminalTab {
+function createTab(cwd?: string): TerminalTab {
   tabCounter++
+  const remote = parseRemoteUri(cwd)
   return {
     id: `term-${tabCounter}`,
-    title: `Terminal ${tabCounter}`
+    title: remote ? `SSH: ${remote.hostLabel}` : `Terminal ${tabCounter}`
   }
 }
 
 export function QuakeTerminal({ visible, height, onHeightChange, opacity, onToggle, cwd }: QuakeTerminalProps) {
-  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab()])
+  const [tabs, setTabs] = useState<TerminalTab[]>(() => [createTab(cwd)])
   const [activeTabId, setActiveTabId] = useState<string>(() => tabs[0].id)
   const [isResizing, setIsResizing] = useState(false)
   const terminalRefs = useRef<Map<string, Terminal>>(new Map())
+  const hasOpenedOnceRef = useRef(false)
+
+  // Keep the initial unstarted tab's label in sync with SSH workspace before first open
+  useEffect(() => {
+    if (visible) {
+      hasOpenedOnceRef.current = true
+      return
+    }
+    if (hasOpenedOnceRef.current) return
+    const remote = parseRemoteUri(cwd)
+    const nextTitle = remote ? `SSH: ${remote.hostLabel}` : 'Terminal 1'
+    setTabs(prev => (prev.length === 1 && prev[0].title !== nextTitle ? [{ ...prev[0], title: nextTitle }] : prev))
+  }, [cwd, visible])
 
   // Focus the active terminal when the panel becomes visible
   useEffect(() => {
@@ -55,10 +70,10 @@ export function QuakeTerminal({ visible, height, onHeightChange, opacity, onTogg
   }, [visible, activeTabId])
 
   const handleNewTab = useCallback(() => {
-    const tab = createTab()
+    const tab = createTab(cwd)
     setTabs(prev => [...prev, tab])
     setActiveTabId(tab.id)
-  }, [])
+  }, [cwd])
 
   const handleCloseTab = useCallback((id: string) => {
     setTabs(prev => {
@@ -67,7 +82,7 @@ export function QuakeTerminal({ visible, height, onHeightChange, opacity, onTogg
         // Last tab closed — hide the terminal panel
         onToggle()
         // Create a fresh tab for next time it opens
-        const fresh = createTab()
+        const fresh = createTab(cwd)
         setActiveTabId(fresh.id)
         return [fresh]
       }
@@ -82,7 +97,7 @@ export function QuakeTerminal({ visible, height, onHeightChange, opacity, onTogg
       return remaining
     })
     terminalRefs.current.delete(id)
-  }, [activeTabId, onToggle])
+  }, [activeTabId, onToggle, cwd])
 
   const handleTabExit = useCallback((id: string) => {
     handleCloseTab(id)

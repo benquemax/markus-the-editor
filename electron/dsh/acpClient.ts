@@ -17,6 +17,8 @@ import readline from 'readline'
 import type { DshConfigOption, DshSourceMode } from './types'
 import type { AcpMcpServerWire } from './mcpConfig'
 import { resolveDshSpawn } from './dshRuntime'
+import { isRemotePath, requireValidRemotePath, shellQuote } from '../ssh/remotePath'
+import { buildSshArgs, wrapPosixCommand } from '../ssh/sshClient'
 
 interface JsonRpcRequest {
   jsonrpc: '2.0'
@@ -157,6 +159,7 @@ export class DshAcpClient {
   private stderrBuffer = ''
   private callbacks: AcpClientCallbacks
   private initializedInfo: AcpInitializeResult | null = null
+  private remoteAuthority: string | null = null
 
   constructor(command = 'dsh', callbacks: AcpClientCallbacks = {}, dshSource: DshSourceMode = 'auto') {
     this.command = command
@@ -168,48 +171,86 @@ export class DshAcpClient {
     return this.proc !== null && !this.proc.killed && this.proc.exitCode === null
   }
 
+  get activeRemoteAuthority(): string | null {
+    return this.remoteAuthority
+  }
+
   get agentInfo(): { name?: string; version?: string } | undefined {
     return this.initializedInfo?.agentInfo
   }
 
   /**
-   * Spawns `dsh --profile acp` and performs the ACP `initialize` handshake.
+   * Spawns `dsh --profile acp` locally OR on a remote host over SSH stdio when
+   * `cwd` is an `ssh://` URI, and performs the ACP `initialize` handshake.
    */
   async start(cwd?: string): Promise<AcpInitializeResult> {
-    if (this.isRunning && this.initializedInfo) {
+    const remoteParts = isRemotePath(cwd) ? requireValidRemotePath(cwd!) : null
+    const desiredAuthority = remoteParts?.authority ?? null
+
+    if (this.isRunning && this.initializedInfo && this.remoteAuthority === desiredAuthority) {
       return this.initializedInfo
     }
 
     await this.stop()
     this.stderrBuffer = ''
+    this.remoteAuthority = desiredAuthority
 
-    const { bin, prefixArgs } = resolveDshSpawn(this.command, this.dshSource)
-    const args = [...prefixArgs, '--profile', 'acp']
-    if (!args.includes('--patch')) {
-      const inheritedPatch = buildInheritedProviderPatch()
-      if (inheritedPatch) {
-        args.push('--patch', inheritedPatch)
+    let proc: ChildProcessWithoutNullStreams
+    let spawnLabel: string
+
+    if (remoteParts) {
+      // Never leak a local absolute binary path or multi-word local command onto a remote host;
+      // default to `dsh` unless the configured command is a simple binary name.
+      const configured = (this.command || 'dsh').trim()
+      const isSimpleBinary = /^[A-Za-z0-9._-]+$/.test(configured) && !configured.startsWith('-')
+      const remoteDshCmd = isSimpleBinary ? configured : 'dsh'
+
+      const remotePosixScript = [
+        'export PATH="$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.nvm/current/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"',
+        `cd -- ${shellQuote(remoteParts.remotePath)} || exit 1`,
+        `exec -- ${shellQuote(remoteDshCmd)} --profile acp`
+      ].join('\n')
+
+      const sshArgs = [...buildSshArgs(remoteParts), wrapPosixCommand(remotePosixScript)]
+      spawnLabel = `ssh ${remoteParts.authority} (${remoteDshCmd})`
+      proc = spawn('ssh', sshArgs, {
+        stdio: ['pipe', 'pipe', 'pipe']
+      })
+    } else {
+      const { bin, prefixArgs } = resolveDshSpawn(this.command, this.dshSource)
+      const args = [...prefixArgs, '--profile', 'acp']
+      if (!args.includes('--patch')) {
+        const inheritedPatch = buildInheritedProviderPatch()
+        if (inheritedPatch) {
+          args.push('--patch', inheritedPatch)
+        }
       }
+
+      const safeCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+
+      const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+      // Some local unauthenticated llama/vLLM provider profiles use a named
+      // placeholder env var so dsh-llm-pi-ai exposes the route; supply a benign
+      // placeholder only if unset so direct local endpoints appear automatically.
+      if (!spawnEnv.DSH_DIRECT_LLAMA_PLACEHOLDER) {
+        spawnEnv.DSH_DIRECT_LLAMA_PLACEHOLDER = 'local'
+      }
+
+      spawnLabel = bin
+      proc = spawn(bin, args, {
+        cwd: safeCwd,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: spawnEnv
+      })
     }
+    const currentProc = proc
+    this.proc = currentProc
 
-    const safeCwd = cwd && fs.existsSync(cwd) ? cwd : process.cwd()
+    // Prevent unhandled EPIPE errors if child exits while writing to stdin
+    currentProc.stdin.on('error', () => {})
 
-    const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
-    // Some local unauthenticated llama/vLLM provider profiles use a named
-    // placeholder env var so dsh-llm-pi-ai exposes the route; supply a benign
-    // placeholder only if unset so direct local endpoints appear automatically.
-    if (!spawnEnv.DSH_DIRECT_LLAMA_PLACEHOLDER) {
-      spawnEnv.DSH_DIRECT_LLAMA_PLACEHOLDER = 'local'
-    }
-
-    const proc = spawn(bin, args, {
-      cwd: safeCwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: spawnEnv
-    })
-    this.proc = proc
-
-    proc.stderr.on('data', (chunk: Buffer) => {
+    currentProc.stderr.on('data', (chunk: Buffer) => {
+      if (this.proc !== currentProc) return
       this.stderrBuffer += chunk.toString('utf-8')
       if (this.stderrBuffer.length > 8000) {
         this.stderrBuffer = this.stderrBuffer.slice(-8000)
@@ -217,19 +258,22 @@ export class DshAcpClient {
     })
 
     const spawnErrorPromise = new Promise<never>((_, reject) => {
-      proc.once('error', (err) => {
+      currentProc.once('error', (err) => {
         const enoent = (err as NodeJS.ErrnoException).code === 'ENOENT'
         reject(
           new Error(
             enoent
-              ? `Could not find "${bin}". Install DeepSeek Harness (@deepseek-ai/dsh) or set the dsh command in Settings.`
-              : `Failed to spawn "${bin}": ${err.message}`
+              ? remoteParts
+                ? 'OpenSSH client (`ssh`) not found in PATH.'
+                : `Could not find "${spawnLabel}". Install DeepSeek Harness (@deepseek-ai/dsh) or set the dsh command in Settings.`
+              : `Failed to spawn "${spawnLabel}": ${err.message}`
           )
         )
       })
     })
 
-    proc.on('exit', (code) => {
+    currentProc.on('exit', (code) => {
+      if (this.proc !== currentProc) return
       const stderr = this.stderrBuffer.trim()
       this.cleanupPending(
         new Error(
@@ -243,24 +287,38 @@ export class DshAcpClient {
       this.callbacks.onExit?.(code, stderr)
     })
 
-    this.rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity })
+    this.rl = readline.createInterface({ input: currentProc.stdout, crlfDelay: Infinity })
     this.rl.on('line', (line) => {
+      if (this.proc !== currentProc) return
       const trimmed = line.trim()
       if (!trimmed) return
       this.handleLine(trimmed)
     })
 
-    const initResult = (await Promise.race([
-      this.request('initialize', {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: 'markus-the-editor', version: '0.12.1' }
-      }),
-      spawnErrorPromise
-    ])) as AcpInitializeResult
+    let initTimer: NodeJS.Timeout | null = null
+    const initTimeoutPromise = new Promise<never>((_, reject) => {
+      initTimer = setTimeout(() => {
+        void this.stop()
+        reject(new Error(`Timed out waiting for ${spawnLabel} to initialize (20s)`))
+      }, 20_000)
+    })
 
-    this.initializedInfo = initResult
-    return initResult
+    try {
+      const initResult = (await Promise.race([
+        this.request('initialize', {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: 'markus-the-editor', version: '0.13.0' }
+        }),
+        spawnErrorPromise,
+        initTimeoutPromise
+      ])) as AcpInitializeResult
+
+      this.initializedInfo = initResult
+      return initResult
+    } finally {
+      if (initTimer) clearTimeout(initTimer)
+    }
   }
 
   async newSession(cwd: string, mcpServers: AcpMcpServerWire[] = []): Promise<AcpNewSessionResult> {

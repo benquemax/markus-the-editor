@@ -14,17 +14,33 @@ import type { IncomingMessage, ServerResponse } from 'http'
 import type { Plugin } from 'vite'
 import { CollaboratorService } from './collaboratorService'
 import type { CollaboratorTurnRequest, DshSettings, DshStreamEvent } from './types'
+import { isRemotePath, parseSshConnectInput, requireValidRemotePath } from '../ssh/remotePath'
+import { closeAllControlMasters, listSshConfigHosts, resolveRemoteDirectory } from '../ssh/sshClient'
 
 /**
- * Resolves a browser-supplied workspace path to an existing local directory.
- * Virtual browser paths (e.g. `/workspace` or `/local/...`) fall back to the
- * host project directory so `dsh --profile acp` always runs in a valid cwd.
+ * Resolves a browser-supplied workspace path to an existing local directory,
+ * preserving canonical `ssh://` remote URIs untouched (and rejecting malformed ones).
  */
 function resolveRealCwd(cwd?: string): string {
+  if (cwd && isRemotePath(cwd)) {
+    const parsed = requireValidRemotePath(cwd)
+    return `ssh://${parsed.authority}${parsed.remotePath}`
+  }
   if (cwd && !cwd.startsWith('/workspace') && !cwd.startsWith('/local/') && fs.existsSync(cwd)) {
     return cwd
   }
   return process.cwd()
+}
+
+function isAllowedDevOrigin(req: IncomingMessage): boolean {
+  const origin = req.headers.origin
+  if (!origin) return true
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)
+}
+
+function isJsonRequest(req: IncomingMessage): boolean {
+  const ct = (req.headers['content-type'] || '').toLowerCase()
+  return ct.includes('application/json')
 }
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
@@ -57,12 +73,54 @@ export function dshDevMiddlewarePlugin(): Plugin {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const url = req.url || ''
-        if (!url.startsWith('/api/dsh/')) {
+        const pathname = url.split('?')[0]
+
+        if (!pathname.startsWith('/api/dsh/') && !pathname.startsWith('/api/ssh/')) {
           return next()
         }
 
+        // Prevent cross-origin CSRF from arbitrary webpages open in the browser
+        if (!isAllowedDevOrigin(req)) {
+          return sendJson(res, 403, { success: false, error: 'Cross-origin request rejected' })
+        }
+        if (req.method === 'POST' && !isJsonRequest(req)) {
+          return sendJson(res, 415, { success: false, error: 'Content-Type must be application/json' })
+        }
+
+        if (pathname === '/api/ssh/hosts' && req.method === 'GET') {
+          try {
+            const hosts = await listSshConfigHosts()
+            return sendJson(res, 200, { success: true, hosts })
+          } catch (err) {
+            return sendJson(res, 500, { success: false, hosts: [], error: String(err) })
+          }
+        }
+
+        if (pathname === '/api/ssh/connect' && req.method === 'POST') {
+          try {
+            const body = await readJsonBody<{ spec?: string; host?: string; user?: string; port?: number; path?: string }>(req)
+            const parsed = body.spec?.trim()
+              ? parseSshConnectInput(body.spec)
+              : body.host?.trim()
+                ? { host: body.host.trim(), user: body.user?.trim() || undefined, port: body.port, path: body.path?.trim() || '~' }
+                : null
+            if (!parsed) {
+              return sendJson(res, 400, { success: false, error: 'Invalid SSH address' })
+            }
+            if (body.port) parsed.port = body.port
+            const resolved = await resolveRemoteDirectory(parsed)
+            return sendJson(res, 200, {
+              success: true,
+              path: resolved.canonicalPath,
+              isGitRepo: resolved.isGitRepo,
+              gitRoot: resolved.gitRoot
+            })
+          } catch (err) {
+            return sendJson(res, 200, { success: false, error: err instanceof Error ? err.message : String(err) })
+          }
+        }
+
         const svc = getService()
-        const pathname = url.split('?')[0]
 
         try {
           // Server-Sent Events stream for live collaborator + verifier updates
@@ -137,7 +195,9 @@ export function dshDevMiddlewarePlugin(): Plugin {
               ...body,
               cwd: resolveRealCwd(body.cwd)
             }
-            void svc.runTurn(reqWithCwd)
+            void svc.runTurn(reqWithCwd).catch((err) => {
+              console.error('[DSH] runTurn error:', err)
+            })
             return sendJson(res, 200, { success: true })
           }
 
@@ -147,7 +207,9 @@ export function dshDevMiddlewarePlugin(): Plugin {
               activeFilePath?: string | null
               comments?: CollaboratorTurnRequest['comments']
             }>(req)
-            void svc.verifyWorkspaceNow({ ...body, cwd: resolveRealCwd(body.cwd) })
+            void svc.verifyWorkspaceNow({ ...body, cwd: resolveRealCwd(body.cwd) }).catch((err) => {
+              console.error('[DSH] verifyWorkspaceNow error:', err)
+            })
             return sendJson(res, 200, { success: true })
           }
 
@@ -176,6 +238,7 @@ export function dshDevMiddlewarePlugin(): Plugin {
 
       server.httpServer?.once('close', () => {
         void service?.disconnect()
+        void closeAllControlMasters()
         service = null
       })
     }

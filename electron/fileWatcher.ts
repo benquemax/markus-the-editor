@@ -19,6 +19,13 @@ import chokidar, { FSWatcher } from 'chokidar'
 import fs from 'fs/promises'
 import path from 'path'
 import { BrowserWindow } from 'electron'
+import { isRemotePath } from './ssh/remotePath'
+import {
+  watchRemoteFile,
+  unwatchRemoteFile,
+  markRemoteInternalSave,
+  stopAllRemoteFileWatchers
+} from './ssh/sshWatcher'
 
 const BINARY_EXTENSIONS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'svg', 'webp', 'bmp', 'ico',
@@ -80,6 +87,11 @@ async function emitFileChange(filePath: string, window: BrowserWindow) {
  * Safe to call repeatedly for the same path (no-op if already watched).
  */
 export function setupFileWatcher(filePath: string, window: BrowserWindow) {
+  if (isRemotePath(filePath)) {
+    watchRemoteFile(filePath, window)
+    return
+  }
+
   if (watchers.has(filePath)) {
     return
   }
@@ -132,15 +144,22 @@ export function setupFileWatcher(filePath: string, window: BrowserWindow) {
  * disk write doesn't echo back as an external change event.
  */
 export function markInternalSave(filePath?: string | null) {
-  if (filePath) {
-    lastSaveTimestamps.set(filePath, Date.now())
+  if (!filePath) return
+  if (isRemotePath(filePath)) {
+    markRemoteInternalSave(filePath)
+    return
   }
+  lastSaveTimestamps.set(filePath, Date.now())
 }
 
 /**
  * Stops watching a single file (e.g., when its tab is closed).
  */
 export function unwatchFile(filePath: string) {
+  if (isRemotePath(filePath)) {
+    unwatchRemoteFile(filePath)
+    return
+  }
   const entry = watchers.get(filePath)
   if (!entry) return
   if (entry.recheckTimer) {
@@ -157,4 +176,5 @@ export function stopFileWatcher() {
   for (const [filePath] of watchers) {
     unwatchFile(filePath)
   }
+  stopAllRemoteFileWatchers()
 }

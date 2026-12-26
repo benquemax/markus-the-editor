@@ -11,6 +11,9 @@ import { setupDirectoryWatcherHandlers, stopDirectoryWatcher } from './directory
 import { setupTerminalHandlers, destroyAllTerminals } from './terminal'
 import { setupConverterHandlers } from './converter'
 import { setupDshHandlers, shutdownDsh } from './dsh'
+import { setupSshHandlers, closeAllControlMasters } from './ssh'
+import { isRemotePath, basenameRemotePath } from './ssh/remotePath'
+import { readRemoteFile, writeRemoteFile } from './ssh/sshClient'
 import { initLogger, captureProcessErrors, setupLoggerHandlers, closeLogger } from './logger'
 import Store from 'electron-store'
 
@@ -218,29 +221,36 @@ async function handleOpenFolder() {
   }
 }
 
-async function openFile(filePath: string) {
-  if (!mainWindow) return
+async function openFile(filePath: string): Promise<boolean> {
+  if (!mainWindow) return false
 
   try {
-    currentFilePath = filePath
-    mainWindow.setTitle(`Markus - ${path.basename(filePath)}`)
+    const displayName = isRemotePath(filePath) ? basenameRemotePath(filePath) : path.basename(filePath)
 
     if (isBinaryFile(filePath)) {
-      // Read binary files as base64
-      const data = await fs.readFile(filePath)
+      const data = isRemotePath(filePath)
+        ? await readRemoteFile(filePath)
+        : await fs.readFile(filePath)
+      currentFilePath = filePath
+      mainWindow.setTitle(`Markus - ${displayName}`)
       mainWindow.webContents.send('file:binaryOpened', { data: data.toString('base64'), filePath })
     } else {
-      // Read text files as utf-8
-      const content = await fs.readFile(filePath, 'utf-8')
+      const content = isRemotePath(filePath)
+        ? (await readRemoteFile(filePath)).toString('utf-8')
+        : await fs.readFile(filePath, 'utf-8')
+      currentFilePath = filePath
+      mainWindow.setTitle(`Markus - ${displayName}`)
       mainWindow.webContents.send('file:opened', { content, filePath })
     }
 
-    // Watch all open files (text & binary) for real-time external updates
+    // Watch all open files (text & binary, local & remote SSH) for real-time external updates
     setupFileWatcher(filePath, mainWindow)
 
     addToRecentFiles(filePath)
+    return true
   } catch (error) {
     dialog.showErrorBox('Error', `Failed to open file: ${error}`)
+    return false
   }
 }
 
@@ -254,6 +264,11 @@ async function handleSaveFile() {
   }
 }
 
+function getSafeLocalDefaultPath(filePath: string | null, fallback: string): string {
+  if (!filePath) return fallback
+  return isRemotePath(filePath) ? basenameRemotePath(filePath) : filePath
+}
+
 async function handleSaveAsFile() {
   if (!mainWindow) return
 
@@ -262,7 +277,7 @@ async function handleSaveAsFile() {
       { name: 'Markdown', extensions: ['md'] },
       { name: 'All Files', extensions: ['*'] }
     ],
-    defaultPath: currentFilePath || 'untitled.md'
+    defaultPath: getSafeLocalDefaultPath(currentFilePath, 'untitled.md')
   })
 
   if (!result.canceled && result.filePath) {
@@ -277,11 +292,10 @@ async function handleSaveAsFile() {
 async function handlePrintToPdf() {
   if (!mainWindow) return
 
+  const baseDefault = getSafeLocalDefaultPath(currentFilePath, 'document.pdf')
   const result = await showSaveDialog({
     filters: [{ name: 'PDF', extensions: ['pdf'] }],
-    defaultPath: currentFilePath
-      ? currentFilePath.replace(/\.(md|markdown)$/i, '.pdf')
-      : 'document.pdf'
+    defaultPath: baseDefault.replace(/\.(md|markdown)$/i, '.pdf')
   })
 
   if (!result.canceled && result.filePath) {
@@ -312,7 +326,12 @@ ipcMain.handle('file:save', async (_, content: string, targetPath?: string) => {
 
   try {
     markInternalSave(fileToSave)
-    await fs.writeFile(fileToSave, content, 'utf-8')
+    if (isRemotePath(fileToSave)) {
+      await writeRemoteFile(fileToSave, content)
+      markInternalSave(fileToSave)
+    } else {
+      await fs.writeFile(fileToSave, content, 'utf-8')
+    }
     currentFilePath = fileToSave
     if (mainWindow) {
       setupFileWatcher(fileToSave, mainWindow)
@@ -321,6 +340,17 @@ ipcMain.handle('file:save', async (_, content: string, targetPath?: string) => {
   } catch (error) {
     return { success: false, error: String(error) }
   }
+})
+
+ipcMain.handle('file:setCurrentPath', (_, nextPath: string | null) => {
+  currentFilePath = nextPath || null
+  if (mainWindow) {
+    const displayName = currentFilePath
+      ? (isRemotePath(currentFilePath) ? basenameRemotePath(currentFilePath) : path.basename(currentFilePath))
+      : 'Untitled'
+    mainWindow.setTitle(`Markus - ${displayName}`)
+  }
+  return { success: true }
 })
 
 ipcMain.handle('file:watch', (_, filePath: string) => {
@@ -349,7 +379,7 @@ ipcMain.handle('file:saveAs', async (_, content: string) => {
       { name: 'Markdown', extensions: ['md'] },
       { name: 'All Files', extensions: ['*'] }
     ],
-    defaultPath: currentFilePath || 'untitled.md'
+    defaultPath: getSafeLocalDefaultPath(currentFilePath, 'untitled.md')
   })
 
   if (result.canceled || !result.filePath) {
@@ -374,7 +404,9 @@ ipcMain.handle('file:getCurrentPath', () => currentFilePath)
 // Read a binary file as base64
 ipcMain.handle('file:readBinary', async (_, filePath: string) => {
   try {
-    const data = await fs.readFile(filePath)
+    const data = isRemotePath(filePath)
+      ? await readRemoteFile(filePath)
+      : await fs.readFile(filePath)
     return { success: true, data: data.toString('base64') }
   } catch (error) {
     return { success: false, error: String(error) }
@@ -388,7 +420,13 @@ ipcMain.handle('file:saveBinary', async (_, base64Data: string, targetPath?: str
 
   try {
     markInternalSave(fileToSave)
-    await fs.writeFile(fileToSave, Buffer.from(base64Data, 'base64'))
+    const buf = Buffer.from(base64Data, 'base64')
+    if (isRemotePath(fileToSave)) {
+      await writeRemoteFile(fileToSave, buf)
+      markInternalSave(fileToSave)
+    } else {
+      await fs.writeFile(fileToSave, buf)
+    }
     currentFilePath = fileToSave
     if (mainWindow) {
       setupFileWatcher(fileToSave, mainWindow)
@@ -426,6 +464,9 @@ setupAiHandlers(ipcMain, store)
 // Set up DeepSeek Harness (DSH) ACP Collaborator handlers
 setupDshHandlers(ipcMain, () => mainWindow, store)
 
+// Set up Remote SSH Workspace handlers
+setupSshHandlers(ipcMain)
+
 // Set up file explorer handlers
 setupFileExplorerHandlers(ipcMain, () => mainWindow)
 setupDirectoryWatcherHandlers(ipcMain, () => mainWindow)
@@ -455,11 +496,15 @@ setupTerminalHandlers(
   }
 )
 
-// Handle file dropped onto window
+// Handle file dropped onto window or clicked in workspace (local or remote SSH)
 ipcMain.handle('file:openPath', async (_, filePath: string) => {
+  if (isRemotePath(filePath)) {
+    const ok = await openFile(filePath)
+    return ok ? { success: true } : { success: false, error: 'Failed to open remote file' }
+  }
   if (existsSync(filePath)) {
-    await openFile(filePath)
-    return { success: true }
+    const ok = await openFile(filePath)
+    return ok ? { success: true } : { success: false, error: 'Failed to open file' }
   }
   return { success: false, error: 'File not found' }
 })
@@ -520,9 +565,17 @@ ipcMain.handle('workspace:list', async () => {
   }
 })
 
+function resolveSafeWorkspaceFile(fileName: string): string {
+  const base = path.basename(fileName)
+  if (!base || base !== fileName || !base.endsWith('.json') || base.includes('..')) {
+    throw new Error('Invalid workspace filename')
+  }
+  return path.join(getWorkspaceDir(), base)
+}
+
 ipcMain.handle('workspace:load', async (_, fileName: string) => {
   try {
-    const filePath = path.join(getWorkspaceDir(), fileName)
+    const filePath = resolveSafeWorkspaceFile(fileName)
     const content = await fs.readFile(filePath, 'utf-8')
     const data = JSON.parse(content)
     return { success: true, folders: data.folders || [] }
@@ -533,7 +586,7 @@ ipcMain.handle('workspace:load', async (_, fileName: string) => {
 
 ipcMain.handle('workspace:delete', async (_, fileName: string) => {
   try {
-    const filePath = path.join(getWorkspaceDir(), fileName)
+    const filePath = resolveSafeWorkspaceFile(fileName)
     await fs.unlink(filePath)
     return { success: true }
   } catch (error) {
@@ -568,12 +621,25 @@ app.whenReady().then(async () => {
   })
 })
 
-app.on('window-all-closed', async () => {
+let isQuitting = false
+
+app.on('before-quit', (event) => {
+  if (isQuitting) return
+  event.preventDefault()
+  isQuitting = true
   destroyAllTerminals()
-  await shutdownDsh()
   stopFileWatcher()
   stopDirectoryWatcher()
-  closeLogger()
+  Promise.allSettled([shutdownDsh(), closeAllControlMasters()]).finally(() => {
+    closeLogger()
+    app.quit()
+  })
+})
+
+app.on('window-all-closed', () => {
+  destroyAllTerminals()
+  stopFileWatcher()
+  stopDirectoryWatcher()
   if (process.platform !== 'darwin') {
     app.quit()
   }

@@ -47,8 +47,24 @@ import {
 } from './types'
 import { discoverDshProfileMcpServers, toAcpMcpServers } from './mcpConfig'
 import { getDshRuntimeInfo, installManagedDsh } from './dshRuntime'
+import { isRemotePath, parseRemotePath, requireValidRemotePath } from '../ssh/remotePath'
+import { getRemoteScopedGitDiff } from '../ssh/sshGit'
 
 const MAX_DIFF_CHARS = 12_000
+
+function normalizeWorkspaceCwd(cwd?: string | null): string {
+  if (cwd && isRemotePath(cwd)) {
+    const parsed = requireValidRemotePath(cwd)
+    return `ssh://${parsed.authority}${parsed.remotePath}`
+  }
+  return path.resolve(cwd || process.cwd())
+}
+
+function toSessionFsPath(p: string | null | undefined): string | null | undefined {
+  if (!p) return p
+  const parsed = isRemotePath(p) ? parseRemotePath(p) : null
+  return parsed ? parsed.remotePath : p
+}
 
 /**
  * Captures a scoped git diff for only the edited files so the hostile PR
@@ -259,20 +275,50 @@ export class CollaboratorService {
    * Ensures `dsh --profile acp` is running and has an active primary session for `cwd`.
    */
   async connect(cwd: string): Promise<DshStatus> {
-    const resolvedCwd = path.resolve(cwd || process.cwd())
+    const resolvedCwd = normalizeWorkspaceCwd(cwd)
+    const remoteParts = isRemotePath(resolvedCwd) ? parseRemotePath(resolvedCwd) : null
+    const desiredAuthority = remoteParts?.authority ?? null
+    const sessionFsCwd = remoteParts ? remoteParts.remotePath : resolvedCwd
 
-    if (this.client?.isRunning && this.primarySessionId && this.activeCwd === resolvedCwd) {
+    if (
+      this.client?.isRunning &&
+      this.primarySessionId &&
+      this.activeCwd === resolvedCwd &&
+      this.client.activeRemoteAuthority === desiredAuthority
+    ) {
       return this.status
     }
 
-    this.updateStatus({ state: 'starting', error: null, command: this.settings.command })
+    this.updateStatus({
+      state: 'starting',
+      error: null,
+      command: this.settings.command,
+      remoteHost: desiredAuthority
+    })
 
     try {
-      if (!this.client || !this.client.isRunning) {
-        this.client = new DshAcpClient(this.settings.command, {
-          onSessionUpdate: (params) => this.handleSessionUpdate(params),
-          onPermissionRequest: (params) => this.handlePermissionRequest(params),
+      const needsRestart =
+        !this.client ||
+        !this.client.isRunning ||
+        this.client.activeRemoteAuthority !== desiredAuthority
+
+      if (needsRestart) {
+        const previousClient = this.client
+        this.primarySessionId = null
+        this.verifierSessionId = null
+        const nextClient = new DshAcpClient(this.settings.command, {
+          onSessionUpdate: (params) => {
+            if (this.client !== nextClient) return
+            this.handleSessionUpdate(params)
+          },
+          onPermissionRequest: (params) => {
+            if (this.client !== nextClient) {
+              return Promise.resolve({ outcome: { outcome: 'cancelled' } })
+            }
+            return this.handlePermissionRequest(params)
+          },
           onExit: (_code, stderr) => {
+            if (this.client !== nextClient) return
             this.primarySessionId = null
             this.verifierSessionId = null
             this.rejectAllPermissions()
@@ -283,22 +329,31 @@ export class CollaboratorService {
             })
           }
         }, this.settings.dshSource)
-        const init = await this.client.start(resolvedCwd)
+        this.client = nextClient
+        if (previousClient?.isRunning) {
+          await previousClient.stop().catch(() => {})
+        }
+        const init = await nextClient.start(resolvedCwd)
         this.updateStatus({
           agentName: init.agentInfo?.name || 'deepseek-harness-acp',
-          agentVersion: init.agentInfo?.version
+          agentVersion: init.agentInfo?.version,
+          remoteHost: desiredAuthority
         })
       }
 
       // Close previous primary session if workspace changed
       if (this.primarySessionId && this.activeCwd !== resolvedCwd) {
-        await this.client.closeSession(this.primarySessionId).catch(() => {})
+        await this.client!.closeSession(this.primarySessionId).catch(() => {})
         this.primarySessionId = null
       }
 
       if (!this.primarySessionId) {
-        const acpMcpServers = toAcpMcpServers(this.settings.mcpServers)
-        const created = await this.client.newSession(resolvedCwd, acpMcpServers)
+        // On remote SSH hosts, only forward HTTP MCP servers (local stdio binary paths don't exist remotely)
+        const eligibleMcp = remoteParts
+          ? this.settings.mcpServers.filter(s => s.transport === 'http')
+          : this.settings.mcpServers
+        const acpMcpServers = toAcpMcpServers(eligibleMcp)
+        const created = await this.client!.newSession(sessionFsCwd, acpMcpServers)
         this.primarySessionId = created.sessionId
         this.activeCwd = resolvedCwd
         let configOptions = created.configOptions ?? []
@@ -308,7 +363,7 @@ export class CollaboratorService {
         const preferredModel = pickPreferredDefaultModel(configOptions)
         if (preferredModel) {
           try {
-            const updated = await this.client.setConfigOption(created.sessionId, 'model', preferredModel)
+            const updated = await this.client!.setConfigOption(created.sessionId, 'model', preferredModel)
             configOptions = updated.configOptions
           } catch {
             // Keep DSH's initial default if switching fails
@@ -319,6 +374,7 @@ export class CollaboratorService {
           state: 'ready',
           sessionId: created.sessionId,
           cwd: resolvedCwd,
+          remoteHost: desiredAuthority,
           error: null,
           configOptions,
           activeMcpServers: acpMcpServers.map(s => s.name)
@@ -341,7 +397,7 @@ export class CollaboratorService {
    * Starts a fresh primary session for the given workspace.
    */
   async newSession(cwd: string): Promise<DshStatus> {
-    const resolvedCwd = path.resolve(cwd || this.activeCwd || process.cwd())
+    const resolvedCwd = normalizeWorkspaceCwd(cwd || this.activeCwd || process.cwd())
     if (this.client?.isRunning && this.primarySessionId) {
       await this.client.closeSession(this.primarySessionId).catch(() => {})
       this.primarySessionId = null
@@ -431,7 +487,17 @@ export class CollaboratorService {
           ? 'Markus drafting changes (Advocatus Diaboli active)...'
           : 'Markus is working on your request...'
       )
-      const collaboratorPrompt = buildCollaboratorPrompt({ ...req, verify: shouldVerify })
+      const effectiveCwd = this.activeCwd || req.cwd
+      const sessionReq: CollaboratorTurnRequest = {
+        ...req,
+        cwd: toSessionFsPath(effectiveCwd) || effectiveCwd,
+        activeFilePath: toSessionFsPath(req.activeFilePath),
+        workspaceFolders: req.workspaceFolders?.map(f => toSessionFsPath(f) || f),
+        comments: req.comments?.map(c => ({ ...c, filePath: toSessionFsPath(c.filePath) })),
+        activeDocumentComments: req.activeDocumentComments?.map(c => ({ ...c, filePath: toSessionFsPath(c.filePath) })),
+        verify: shouldVerify
+      }
+      const collaboratorPrompt = buildCollaboratorPrompt(sessionReq)
       const primaryResult = await this.client.prompt(this.primarySessionId, collaboratorPrompt)
       lastStopReason = primaryResult.stopReason
 
@@ -452,7 +518,9 @@ export class CollaboratorService {
           if (this.cancelled) break
 
           const currentEditedFiles = Array.from(this.editedFilesThisTurn)
-          const scopedDiff = captureScopedGitDiff(this.activeCwd || req.cwd, currentEditedFiles)
+          const scopedDiff = isRemotePath(effectiveCwd)
+            ? await getRemoteScopedGitDiff(effectiveCwd, currentEditedFiles, MAX_DIFF_CHARS)
+            : captureScopedGitDiff(effectiveCwd, currentEditedFiles)
 
           this.setPhase(
             'verifying',
@@ -462,12 +530,12 @@ export class CollaboratorService {
           )
 
           const report = await this.runVerifierSubagent({
-            cwd: this.activeCwd || req.cwd,
+            cwd: effectiveCwd,
             originalRequest: req.prompt,
-            activeFilePath: req.activeFilePath,
+            activeFilePath: sessionReq.activeFilePath,
             editedFiles: currentEditedFiles,
             gitDiff: scopedDiff,
-            comments: req.comments,
+            comments: sessionReq.comments,
             collaboratorSummary: this.currentPrimaryText,
             round,
             maxRounds
@@ -615,7 +683,8 @@ export class CollaboratorService {
 
     try {
       // Fresh, isolated ACP session with clean context & no MCP side effects
-      const created = await this.client.newSession(params.cwd, [])
+      const verifierFsCwd = toSessionFsPath(params.cwd) || params.cwd
+      const created = await this.client.newSession(verifierFsCwd, [])
       sessionId = created.sessionId
       this.verifierSessionId = sessionId
 
@@ -627,6 +696,9 @@ export class CollaboratorService {
 
       const verifierPrompt = buildVerifierPrompt({
         ...params,
+        activeFilePath: toSessionFsPath(params.activeFilePath),
+        editedFiles: params.editedFiles.map(f => toSessionFsPath(f) || f),
+        comments: params.comments?.map(c => ({ ...c, filePath: toSessionFsPath(c.filePath) })),
         aspects: this.settings.extraEffortAspects
       })
       await this.client.prompt(sessionId, verifierPrompt)

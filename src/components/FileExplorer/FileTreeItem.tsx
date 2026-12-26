@@ -9,6 +9,7 @@
 import { useState } from 'react'
 import { ChevronRight, ChevronDown, Folder, File, FileText, Loader2, FilePlus, FolderPlus, Image, Film, Braces, Code } from 'lucide-react'
 import { cn } from '../../lib/utils'
+import { isRemotePath, joinWorkspacePath } from '../../lib/remotePath'
 import { FileTreeNode, GitStatus } from '../../lib/fileTree'
 import { getFileType } from '../../lib/fileTypes'
 import { extractDroppedUrl } from '../../lib/urlUtils'
@@ -165,8 +166,8 @@ export function FileTreeItem({
 
       const ext = '.' + (file.name.split('.').pop() || '').toLowerCase()
 
-      if (IMPORTABLE_EXTENSIONS.includes(ext)) {
-        // Offer to convert document formats to Markdown instead of copying
+      if (IMPORTABLE_EXTENSIONS.includes(ext) && !isRemotePath(node.path)) {
+        // Offer to convert document formats to Markdown instead of copying (local folders)
         const result = await window.electron.dialog.showMessage({
           type: 'question',
           title: 'Convert to Markdown?',
@@ -183,8 +184,16 @@ export function FileTreeItem({
         // "Copy as-is" falls through to the copy below
       }
 
-      const destPath = `${node.path}/${file.name}`
-      await window.electron.explorer.copyFile(sourcePath, destPath)
+      const destPath = joinWorkspacePath(node.path, file.name)
+      const copyRes = await window.electron.explorer.copyFile(sourcePath, destPath)
+      if (!copyRes.success) {
+        await window.electron.dialog.showMessage({
+          type: 'error',
+          title: 'Copy Failed',
+          message: copyRes.error || `Failed to copy "${file.name}"`,
+          buttons: ['OK']
+        })
+      }
     }
 
     // Notify parent to refresh the tree

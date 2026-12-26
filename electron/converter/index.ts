@@ -19,6 +19,7 @@ import fs from 'fs/promises'
 import { importFile, IMPORTABLE_EXTENSIONS } from './importers'
 import { exportDocx, exportOdt, exportHtml } from './exporters'
 import { importUrl } from './urlImporter'
+import { basenameRemotePath, isRemotePath } from '../ssh/remotePath'
 
 type DialogResult<T> = T
 type OpenDialogFn = (options: Electron.OpenDialogOptions) => Promise<DialogResult<Electron.OpenDialogReturnValue>>
@@ -215,8 +216,12 @@ export function setupConverterHandlers({
     try {
       const { content, format } = payload
       const currentPath = getCurrentFilePath()
-      const baseName = currentPath
-        ? path.basename(currentPath, path.extname(currentPath))
+      const currentIsRemote = isRemotePath(currentPath)
+      const currentBase = currentPath
+        ? (currentIsRemote ? basenameRemotePath(currentPath) : path.basename(currentPath))
+        : ''
+      const baseName = currentBase
+        ? currentBase.replace(/\.[^.]+$/, '') || 'document'
         : 'document'
       const title = baseName
 
@@ -228,7 +233,7 @@ export function setupConverterHandlers({
       }
 
       const config = formatConfig[format]
-      const defaultPath = currentPath
+      const defaultPath = currentPath && !currentIsRemote
         ? currentPath.replace(/\.[^.]+$/, config.defaultExt)
         : `${baseName}${config.defaultExt}`
 

@@ -5,6 +5,7 @@
  */
 
 import { useState, useEffect, useRef } from 'react'
+import { getPathDisplayName } from '../../lib/remotePath'
 
 interface NewItemDialogProps {
   isOpen: boolean
@@ -54,7 +55,7 @@ export function NewItemDialog({ isOpen, type, parentPath, onClose, onCreate }: N
     }
   }
 
-  const parentName = parentPath.split('/').pop() || parentPath
+  const parentName = getPathDisplayName(parentPath)
 
   return (
     <div

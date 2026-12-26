@@ -5,13 +5,14 @@
  * Each folder is wrapped in a bordered container for visual grouping.
  */
 
-import { useState, useCallback, useEffect } from 'react'
-import { ChevronDown, ChevronRight, Folder, X, GitBranch, Upload, Save, Loader2, AlertCircle, FilePlus, FolderPlus } from 'lucide-react'
+import { useState, useCallback, useEffect, useRef } from 'react'
+import { ChevronDown, ChevronRight, Folder, X, GitBranch, Upload, Save, Loader2, AlertCircle, FilePlus, FolderPlus, Server, RefreshCw } from 'lucide-react'
 import { FileTree } from '../FileExplorer/FileTree'
 import { NewItemDialog } from '../FileExplorer/NewItemDialog'
 import { useFileExplorer } from '../FileExplorer/useFileExplorer'
 import { FileTreeNode } from '../../lib/fileTree'
 import { getFileType, isSupportedFile } from '../../lib/fileTypes'
+import { getPathDisplayName, joinWorkspacePath, parseRemoteUri } from '../../lib/remotePath'
 import { cn } from '../../lib/utils'
 
 interface FolderPanelProps {
@@ -24,11 +25,10 @@ interface FolderPanelProps {
 }
 
 /**
- * Gets the display name for a folder path.
+ * Gets the display name for a folder path (local or remote SSH URI).
  */
 function getFolderName(folderPath: string): string {
-  const parts = folderPath.split('/')
-  return parts[parts.length - 1] || folderPath
+  return getPathDisplayName(folderPath)
 }
 
 export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict, activeFilePath }: FolderPanelProps) {
@@ -47,30 +47,50 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
   const [gitStatus, setGitStatus] = useState<string | null>(null)
   const [aheadCount, setAheadCount] = useState(0)
   const [hasUncommittedChanges, setHasUncommittedChanges] = useState(false)
+  const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const flashGitStatus = useCallback((label: string) => {
+    setGitStatus(label)
+    if (statusTimerRef.current) clearTimeout(statusTimerRef.current)
+    statusTimerRef.current = setTimeout(() => {
+      setGitStatus(null)
+      statusTimerRef.current = null
+    }, 3000)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (statusTimerRef.current) clearTimeout(statusTimerRef.current)
+    }
+  }, [])
 
   /**
-   * Checks git status and updates ahead count and uncommitted changes state.
+   * Checks git status for THIS folder's repository and updates ahead/dirty counts.
    */
   const checkGitStatus = useCallback(async () => {
     if (!isGitRepo) return
     try {
-      const status = await window.electron.git.status()
-      // Handle null response when no file is open
+      const status = await window.electron.git.status(path)
       if (!status) return
       setAheadCount(status.ahead)
-      // Check if there are any uncommitted changes (modified, added, deleted files)
       setHasUncommittedChanges(status.files.length > 0)
     } catch {
       // Silently ignore errors
     }
-  }, [isGitRepo])
+  }, [isGitRepo, path])
 
-  // Check git status on mount and after operations
+  // Check git status on mount, on commits, and periodically
   useEffect(() => {
     checkGitStatus()
-    // Check periodically every 30 seconds
     const interval = setInterval(checkGitStatus, 30000)
-    return () => clearInterval(interval)
+    const handleCommitted = () => {
+      void checkGitStatus()
+    }
+    window.addEventListener('git:committed', handleCommitted)
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener('git:committed', handleCommitted)
+    }
   }, [checkGitStatus])
 
   const handleOpenFile = useCallback((filePath: string) => {
@@ -121,7 +141,7 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
   }, [])
 
   const handleCreateItem = useCallback(async (name: string) => {
-    const fullPath = `${newItemDialog.parentPath}/${name}`
+    const fullPath = joinWorkspacePath(newItemDialog.parentPath, name)
 
     if (newItemDialog.type === 'file') {
       const result = await window.electron.explorer.createFile(fullPath)
@@ -168,30 +188,29 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
     setGitStatus(null)
 
     try {
-      const addResult = await window.electron.git.addAll()
+      const addResult = await window.electron.git.addAll(path)
       if (!addResult.success) {
         setGitError(addResult.error || 'Failed to stage changes')
         return
       }
 
-      const commitResult = await window.electron.git.commit(message.trim())
+      const commitResult = await window.electron.git.commit(message.trim(), path)
       if (!commitResult.success) {
         setGitError(commitResult.error || 'Failed to commit')
         return
       }
 
       setMessage('')
-      setGitStatus('Changes saved')
+      flashGitStatus('Changes saved')
       checkGitStatus()
       refresh()
       window.dispatchEvent(new Event('git:committed'))
-      setTimeout(() => setGitStatus(null), 3000)
     } catch (err) {
       setGitError(String(err))
     } finally {
       setIsCommitting(false)
     }
-  }, [message, checkGitStatus, refresh])
+  }, [message, path, checkGitStatus, refresh, flashGitStatus])
 
   // Git push handler
   const handlePush = useCallback(async () => {
@@ -201,13 +220,13 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
 
     try {
       if (message.trim()) {
-        const addResult = await window.electron.git.addAll()
+        const addResult = await window.electron.git.addAll(path)
         if (!addResult.success) {
           setGitError(addResult.error || 'Failed to stage changes')
           return
         }
 
-        const commitResult = await window.electron.git.commit(message.trim())
+        const commitResult = await window.electron.git.commit(message.trim(), path)
         if (!commitResult.success) {
           setGitError(commitResult.error || 'Failed to commit')
           return
@@ -215,7 +234,7 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
         setMessage('')
       }
 
-      const pushResult = await window.electron.git.pushWithConflictHandling()
+      const pushResult = await window.electron.git.pushWithConflictHandling(path)
 
       if (!pushResult.success) {
         setGitError(pushResult.error || 'Failed to push')
@@ -227,19 +246,19 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
         return
       }
 
-      setGitStatus('Synced')
+      flashGitStatus('Synced')
       checkGitStatus()
       refresh()
       window.dispatchEvent(new Event('git:committed'))
-      setTimeout(() => setGitStatus(null), 3000)
     } catch (err) {
       setGitError(String(err))
     } finally {
       setIsPushing(false)
     }
-  }, [message, onConflict, checkGitStatus, refresh])
+  }, [message, path, onConflict, checkGitStatus, refresh, flashGitStatus])
 
   const isGitLoading = isCommitting || isPushing
+  const remoteInfo = parseRemoteUri(path)
 
   return (
     <div className="rounded-lg border border-border/70 mb-2 overflow-hidden bg-background/70">
@@ -247,14 +266,26 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
       <div
         className="group flex items-center gap-1.5 px-2.5 py-2 bg-muted/40 cursor-pointer hover:bg-muted/70 transition-colors"
         onClick={() => setIsExpanded(!isExpanded)}
+        title={path}
       >
         {isExpanded ? (
           <ChevronDown className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
         ) : (
           <ChevronRight className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
         )}
-        <Folder className="w-3.5 h-3.5 text-primary/80 flex-shrink-0" />
-        <span className="text-xs font-semibold tracking-tight truncate flex-1">{getFolderName(path)}</span>
+        {remoteInfo ? (
+          <Server className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400 flex-shrink-0" />
+        ) : (
+          <Folder className="w-3.5 h-3.5 text-primary/80 flex-shrink-0" />
+        )}
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-semibold tracking-tight truncate">{getFolderName(path)}</div>
+          {remoteInfo && (
+            <div className="text-[10px] font-mono text-blue-600 dark:text-blue-300 truncate leading-tight">
+              {remoteInfo.hostLabel}
+            </div>
+          )}
+        </div>
         {isGitRepo && (
           <span title="Git repository" className="text-muted-foreground">
             <GitBranch className="w-3 h-3 flex-shrink-0" />
@@ -377,7 +408,17 @@ export function FolderPanel({ path, isGitRepo, onOpenFile, onRemove, onConflict,
                 <Loader2 className="w-4 h-4 animate-spin text-muted-foreground" />
               </div>
             ) : error ? (
-              <div className="p-2 text-xs text-destructive">{error}</div>
+              <div className="p-2 space-y-1.5 text-xs text-destructive">
+                <div className="break-words">{error}</div>
+                <button
+                  type="button"
+                  onClick={() => void refresh()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-muted text-foreground hover:bg-accent transition-colors text-[11px]"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Retry
+                </button>
+              </div>
             ) : tree.length === 0 ? (
               <div className="p-2 text-xs text-muted-foreground text-center">Empty folder</div>
             ) : (

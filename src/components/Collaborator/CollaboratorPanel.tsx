@@ -37,6 +37,7 @@ import {
 } from '../../lib/collaboratorBridge'
 import { MarkdownMessage } from './MarkdownMessage'
 import { ThemedSelect, SelectOptionItem } from '../ThemedSelect'
+import { findEnclosingFolder, parseRemoteUri, resolvePathAgainstWorkspace } from '../../lib/remotePath'
 
 interface ToolCallItem {
   id: string
@@ -77,6 +78,7 @@ interface TimelineEntry {
   advocatusEnabled?: boolean
   editedFiles?: string[]
   isStreaming?: boolean
+  cwd?: string
 }
 
 const WRITE_TOOL_PATTERN = /(write|edit|replace|create|delete|remove|patch|save)/i
@@ -151,7 +153,18 @@ export function CollaboratorPanel({
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const activeAssistantIdRef = useRef<string | null>(null)
 
-  const primaryCwd = workspaceFolders[0] || ''
+  // Prefer the workspace folder enclosing the active file (critical when mixing local & remote SSH folders)
+  const primaryCwd =
+    findEnclosingFolder(activeFilePath, workspaceFolders) ||
+    workspaceFolders[0] ||
+    ''
+  const primaryCwdRef = useRef(primaryCwd)
+  primaryCwdRef.current = primaryCwd
+  const activeRemoteInfo = parseRemoteUri(primaryCwd)
+  const displayRemoteHost =
+    status.state === 'ready' || status.state === 'starting'
+      ? status.remoteHost || null
+      : status.remoteHost || activeRemoteInfo?.hostLabel || null
 
   // Scroll feed to bottom on new activity
   useEffect(() => {
@@ -179,7 +192,7 @@ export function CollaboratorPanel({
       activeAssistantIdRef.current = id
       setEntries(prev => [
         ...prev,
-        { id, kind: 'assistant', text: '', steps: [], isStreaming: true }
+        { id, kind: 'assistant', text: '', steps: [], isStreaming: true, cwd: primaryCwdRef.current }
       ])
       return id
     }
@@ -421,7 +434,8 @@ export function CollaboratorPanel({
         text: '',
         steps: [],
         advocatusEnabled: settings.autoVerify,
-        isStreaming: true
+        isStreaming: true,
+        cwd: primaryCwd
       }
     ])
 
@@ -567,6 +581,15 @@ export function CollaboratorPanel({
             <span className="text-[10px] px-1.5 py-0.5 rounded bg-muted text-muted-foreground font-mono">
               DSH
             </span>
+            {displayRemoteHost && (
+              <span
+                className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-blue-500/12 text-blue-600 dark:text-blue-300 font-mono truncate max-w-[120px]"
+                title={`Remote DSH over SSH: ${displayRemoteHost}`}
+              >
+                <Server className="w-2.5 h-2.5 flex-shrink-0" />
+                <span className="truncate">{displayRemoteHost}</span>
+              </span>
+            )}
             {status.activeMcpServers && status.activeMcpServers.length > 0 && (
               <button
                 type="button"
@@ -861,7 +884,7 @@ export function CollaboratorPanel({
                                     {issue.file && (
                                       <button
                                         type="button"
-                                        onClick={() => onOpenFile(issue.file!)}
+                                        onClick={() => onOpenFile(resolvePathAgainstWorkspace(issue.file!, entry.cwd || primaryCwd))}
                                         className="text-[11px] font-mono text-primary hover:underline truncate"
                                         title={`Open ${issue.file}`}
                                       >

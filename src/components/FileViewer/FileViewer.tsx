@@ -13,6 +13,7 @@ import { VideoPlayer } from './VideoPlayer'
 import { JsonEditor } from './JsonEditor'
 import { HtmlEditor, HtmlEditorHandle } from './HtmlEditor'
 import { CodeEditor, CodeEditorHandle } from './CodeEditor'
+import { DiffViewer, DiffViewerHandle } from './DiffViewer'
 import { Tab } from '../TabBar'
 import { FileQuestion } from 'lucide-react'
 
@@ -23,6 +24,8 @@ interface FileViewerProps {
   onSave: () => void
   commentAuthor?: string
   showEdits?: boolean
+  diffMode?: boolean
+  onCloseDiffMode?: () => void
   canvasPanelPercent?: number
   onCanvasPanelPercentChange?: (percent: number) => void
 }
@@ -64,6 +67,8 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
       onSave,
       commentAuthor,
       showEdits,
+      diffMode = false,
+      onCloseDiffMode,
       canvasPanelPercent,
       onCanvasPanelPercentChange
     },
@@ -73,6 +78,7 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
     const htmlEditorRef = useRef<HtmlEditorHandle>(null)
     const imageViewerRef = useRef<ImageViewerHandle>(null)
     const codeEditorRef = useRef<CodeEditorHandle>(null)
+    const diffViewerRef = useRef<DiffViewerHandle>(null)
 
     useImperativeHandle(ref, () => ({
       setContent: (content: string, options?: { preserveScroll?: boolean }) => {
@@ -81,6 +87,9 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
         }
       },
       getContent: () => {
+        if (diffViewerRef.current) {
+          return diffViewerRef.current.getContent()
+        }
         if (proseMirrorRef.current) {
           return proseMirrorRef.current.getContent()
         }
@@ -114,9 +123,30 @@ export const FileViewer = forwardRef<FileViewerHandle, FileViewerProps>(
       }
     }), [tab.content])
 
-    // Handle content changes for non-markdown editors
+    // Handle content changes for non-markdown editors and DiffViewer
     const handleTextContentChange = (content: string) => {
-      onContentChange(content, 0, 0)
+      if (tab.fileType === 'markdown') {
+        const stripped = content.replace(/^---\n[\s\S]*?\n---\n?/, '').trim()
+        const words = stripped ? stripped.split(/\s+/).filter(Boolean).length : 0
+        onContentChange(content, words, stripped.length)
+      } else {
+        onContentChange(content, 0, 0)
+      }
+    }
+
+    // Editable HEAD ↔ Working Copy diff view for any text-based file (keyed per tab for isolated undo stacks)
+    if (diffMode && tab.fileType !== 'image' && tab.fileType !== 'video') {
+      return (
+        <DiffViewer
+          key={tab.id}
+          ref={diffViewerRef}
+          filePath={tab.filePath}
+          content={tab.content}
+          onChange={handleTextContentChange}
+          onSave={onSave}
+          onCloseDiff={onCloseDiffMode}
+        />
+      )
     }
 
     switch (tab.fileType) {

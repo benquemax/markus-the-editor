@@ -15,6 +15,21 @@
 import { Node as ProseMirrorNode } from 'prosemirror-model'
 import { EditorView, NodeView } from 'prosemirror-view'
 import type { ImageWidth, ImageAlign } from '../../lib/imageBlock'
+import { getParentWorkspacePath, isRemotePath, joinWorkspacePath } from '../../lib/remotePath'
+
+function getImageMimeType(src: string): string {
+  const ext = src.split('.').pop()?.toLowerCase() || ''
+  switch (ext) {
+    case 'jpg':
+    case 'jpeg': return 'image/jpeg'
+    case 'gif': return 'image/gif'
+    case 'svg': return 'image/svg+xml'
+    case 'webp': return 'image/webp'
+    case 'bmp': return 'image/bmp'
+    case 'ico': return 'image/x-icon'
+    default: return 'image/png'
+  }
+}
 
 export class ImageBlockView implements NodeView {
   dom: HTMLElement
@@ -23,7 +38,9 @@ export class ImageBlockView implements NodeView {
   private getPos: () => number | undefined
   private img: HTMLImageElement
   private toolbar: HTMLElement
-  private filePath: string | null
+  private getFilePath: () => string | null
+  private destroyed = false
+  private loadSeq = 0
 
   // Width and align button references for active state
   private widthButtons: Map<ImageWidth, HTMLButtonElement> = new Map()
@@ -33,12 +50,12 @@ export class ImageBlockView implements NodeView {
     node: ProseMirrorNode,
     view: EditorView,
     getPos: () => number | undefined,
-    filePath: string | null
+    filePath: string | null | (() => string | null)
   ) {
     this.node = node
     this.view = view
     this.getPos = getPos
-    this.filePath = filePath
+    this.getFilePath = typeof filePath === 'function' ? filePath : () => filePath
 
     // Create the figure container
     this.dom = document.createElement('figure')
@@ -72,7 +89,7 @@ export class ImageBlockView implements NodeView {
     const { src, alt, width, align } = this.node.attrs
 
     // Resolve relative paths to file:// URLs for display
-    this.img.src = this.resolveSrc(src)
+    this.applyResolvedSrc(src)
     this.img.alt = alt || ''
 
     // Set data attributes for CSS styling
@@ -84,28 +101,62 @@ export class ImageBlockView implements NodeView {
   }
 
   /**
-   * Resolves a relative image src to an absolute file:// URL.
-   * Relative paths are resolved against the document's directory.
+   * Resolves local and remote SSH image `src` attributes cleanly.
+   * For remote `ssh://` documents, loads the image over IPC `file.readBinary`
+   * into a `data:` URI so Chromium renders remote images natively without `file://ssh://...`.
    */
-  private resolveSrc(src: string): string {
-    // Already absolute or protocol URL (including data/blob URLs used in web mode)
+  private applyResolvedSrc(src: string): void {
+    const seq = ++this.loadSeq
+    const docPath = this.getFilePath()
+
     if (
-      src.startsWith('/') ||
       src.startsWith('file://') ||
-      src.startsWith('http') ||
+      src.startsWith('http://') ||
+      src.startsWith('https://') ||
       src.startsWith('data:') ||
       src.startsWith('blob:')
     ) {
-      return src.startsWith('/') ? `file://${src}` : src
+      this.img.src = src
+      return
     }
 
-    // Relative path — resolve against document directory
-    if (this.filePath) {
-      const docDir = this.filePath.substring(0, this.filePath.lastIndexOf('/'))
-      return `file://${docDir}/${src}`
+    if (isRemotePath(src) || (docPath && isRemotePath(docPath))) {
+      let remoteUri: string | null = null
+      if (isRemotePath(src)) {
+        remoteUri = src
+      } else if (docPath) {
+        const docDir = getParentWorkspacePath(docPath)
+        if (docDir) {
+          remoteUri = joinWorkspacePath(docDir, src)
+        }
+      }
+      if (remoteUri) {
+        const mime = getImageMimeType(src)
+        window.electron.file
+          .readBinary(remoteUri)
+          .then((res: { success: boolean; data?: string }) => {
+            if (this.destroyed || seq !== this.loadSeq) return
+            if (res.success && res.data) {
+              this.img.src = `data:${mime};base64,${res.data}`
+            }
+          })
+          .catch(() => {})
+        return
+      }
     }
 
-    return src
+    if (src.startsWith('/')) {
+      this.img.src = `file://${src}`
+      return
+    }
+
+    if (docPath) {
+      const docDir = docPath.substring(0, docPath.lastIndexOf('/'))
+      this.img.src = `file://${docDir}/${src}`
+      return
+    }
+
+    this.img.src = src
   }
 
   /** Builds the hover toolbar with width and alignment controls */
@@ -202,7 +253,7 @@ export class ImageBlockView implements NodeView {
   private openLightbox(): void {
     window.dispatchEvent(new CustomEvent('image-lightbox', {
       detail: {
-        src: this.resolveSrc(this.node.attrs.src),
+        src: this.img.src || this.node.attrs.src,
         alt: this.node.attrs.alt || ''
       }
     }))
@@ -237,7 +288,7 @@ export class ImageBlockView implements NodeView {
   }
 
   destroy(): void {
-    // No active timers or listeners to clean up
+    this.destroyed = true
   }
 }
 
@@ -249,7 +300,7 @@ export function createImageBlockNodeView(
   node: ProseMirrorNode,
   view: EditorView,
   getPos: () => number | undefined,
-  filePath: string | null
+  filePath: string | null | (() => string | null)
 ): ImageBlockView {
   return new ImageBlockView(node, view, getPos, filePath)
 }

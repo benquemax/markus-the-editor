@@ -1,15 +1,32 @@
 /**
  * File Explorer IPC Handlers
  *
- * Provides directory and file operations for the file explorer sidebar.
- * Uses simple-git for git-related operations (finding git root, getting file statuses)
- * and Node's fs module for directory reading.
+ * Provides directory, file, and Git status/diff operations for the workspace
+ * sidebar. Transparently routes both local filesystem paths and canonical
+ * `ssh://[user@]host[:port]/path` remote workspace URIs.
  */
 
 import { IpcMain, BrowserWindow, dialog } from 'electron'
 import fs from 'fs/promises'
 import path from 'path'
 import simpleGit from 'simple-git'
+import { isRemotePath } from './ssh/remotePath'
+import {
+  copyLocalFileToRemote,
+  copyRemoteFileSameHost,
+  createRemoteDirectory,
+  createRemoteFile,
+  listRemoteFiles,
+  readRemoteDirectory,
+  readRemoteFile,
+  writeRemoteFile
+} from './ssh/sshClient'
+import {
+  getRemoteExplorerGitStatus,
+  getRemoteFileDiffHunks,
+  getRemoteGitRoot,
+  parseUnifiedDiffHunks
+} from './ssh/sshGit'
 
 export interface FileEntry {
   name: string
@@ -35,23 +52,25 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
    */
   ipcMain.handle('explorer:readDirectory', async (_, dirPath: string) => {
     try {
+      if (isRemotePath(dirPath)) {
+        const entries = await readRemoteDirectory(dirPath)
+        return { success: true, entries }
+      }
+
       const entries = await fs.readdir(dirPath, { withFileTypes: true })
 
-      // Filter and map entries
       const fileEntries: FileEntry[] = entries
         .filter(entry => {
-          // Filter out hidden files and common ignored directories
           if (entry.name.startsWith('.')) return false
           if (entry.name === 'node_modules') return false
           return true
         })
-        .map(entry => ({
+        .map((entry): FileEntry => ({
           name: entry.name,
           path: path.join(dirPath, entry.name),
           type: entry.isDirectory() ? 'directory' : 'file'
         }))
         .sort((a, b) => {
-          // Directories first, then files, both alphabetically
           if (a.type !== b.type) {
             return a.type === 'directory' ? -1 : 1
           }
@@ -65,7 +84,7 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Opens a folder dialog and returns the selected path.
+   * Opens a folder dialog and returns the selected local path.
    */
   ipcMain.handle('explorer:openFolder', async () => {
     const mainWindow = getMainWindow()
@@ -83,19 +102,33 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Finds the git repository root for a given path.
+   * Finds the git repository root for a given local or remote SSH path.
    * Returns null if the path is not inside a git repository.
    */
   ipcMain.handle('explorer:getGitRoot', async (_, filePath: string) => {
     try {
-      const git = simpleGit(filePath)
+      if (isRemotePath(filePath)) {
+        const gitRoot = await getRemoteGitRoot(filePath)
+        return { success: true, gitRoot }
+      }
+
+      let targetDir = filePath
+      try {
+        const stat = await fs.stat(filePath)
+        if (!stat.isDirectory()) {
+          targetDir = path.dirname(filePath)
+        }
+      } catch {
+        targetDir = path.dirname(filePath)
+      }
+
+      const git = simpleGit(targetDir)
       const isRepo = await git.checkIsRepo()
 
       if (!isRepo) {
         return { success: true, gitRoot: null }
       }
 
-      // Get the root directory of the repo
       const root = await git.revparse(['--show-toplevel'])
       return { success: true, gitRoot: root.trim() }
     } catch {
@@ -104,21 +137,23 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Gets the git status for all files in a repository.
-   * Returns a map of file paths to their git status.
+   * Gets the git status for all files in a local or remote repository.
    */
   ipcMain.handle('explorer:getGitStatus', async (_, gitRoot: string) => {
     try {
+      if (isRemotePath(gitRoot)) {
+        const files = await getRemoteExplorerGitStatus(gitRoot)
+        return { success: true, files }
+      }
+
       const git = simpleGit(gitRoot)
       const status = await git.status()
 
       const files: GitFileStatus[] = []
 
-      // Process all file statuses
       for (const file of status.files) {
         let fileStatus: GitFileStatus['status'] | null = null
 
-        // Check index status first (staged changes)
         if (file.index === 'M' || file.working_dir === 'M') {
           fileStatus = 'modified'
         } else if (file.index === 'A') {
@@ -146,11 +181,15 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Creates a new file at the specified path.
+   * Creates a new file at the specified local or remote SSH path.
    */
   ipcMain.handle('explorer:createFile', async (_, filePath: string) => {
     try {
-      // Check if file already exists
+      if (isRemotePath(filePath)) {
+        await createRemoteFile(filePath)
+        return { success: true, path: filePath }
+      }
+
       try {
         await fs.access(filePath)
         return { success: false, error: 'File already exists' }
@@ -158,7 +197,6 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
         // File doesn't exist, good to create
       }
 
-      // Create the file with empty content
       await fs.writeFile(filePath, '', 'utf-8')
       return { success: true, path: filePath }
     } catch (error) {
@@ -167,11 +205,15 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Creates a new directory at the specified path.
+   * Creates a new directory at the specified local or remote SSH path.
    */
   ipcMain.handle('explorer:createDirectory', async (_, dirPath: string) => {
     try {
-      // Check if directory already exists
+      if (isRemotePath(dirPath)) {
+        await createRemoteDirectory(dirPath)
+        return { success: true, path: dirPath }
+      }
+
       try {
         await fs.access(dirPath)
         return { success: false, error: 'Directory already exists' }
@@ -179,7 +221,6 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
         // Directory doesn't exist, good to create
       }
 
-      // Create the directory
       await fs.mkdir(dirPath, { recursive: true })
       return { success: true, path: dirPath }
     } catch (error) {
@@ -188,15 +229,18 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Saves binary data (base64-encoded) to a file path.
-   * Creates parent directories if they don't exist.
-   * Used by image drop to save images alongside the markdown document.
+   * Saves binary data (base64-encoded) to a local or remote SSH file path.
    */
   ipcMain.handle('explorer:saveBinaryFile', async (_, filePath: string, base64Data: string) => {
     try {
+      const buffer = Buffer.from(base64Data, 'base64')
+      if (isRemotePath(filePath)) {
+        await writeRemoteFile(filePath, buffer, { createParents: true })
+        return { success: true, path: filePath }
+      }
+
       const dir = path.dirname(filePath)
       await fs.mkdir(dir, { recursive: true })
-      const buffer = Buffer.from(base64Data, 'base64')
       await fs.writeFile(filePath, buffer)
       return { success: true, path: filePath }
     } catch (error) {
@@ -205,12 +249,16 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Lists file names in a directory.
+   * Lists file names in a local or remote directory.
    * Returns empty list if the directory doesn't exist yet (not an error).
-   * Used to determine the next sequential image number for auto-naming.
    */
   ipcMain.handle('explorer:listFiles', async (_, dirPath: string) => {
     try {
+      if (isRemotePath(dirPath)) {
+        const files = await listRemoteFiles(dirPath)
+        return { success: true, files }
+      }
+
       const entries = await fs.readdir(dirPath)
       return { success: true, files: entries }
     } catch (error) {
@@ -222,11 +270,26 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Copies a file from source path to destination path.
-   * Used when dropping external files into file explorer folders.
+   * Copies a file from source path to destination path (supports local->local,
+   * local->remote, remote->remote, and remote->local).
    */
   ipcMain.handle('explorer:copyFile', async (_, sourcePath: string, destPath: string) => {
     try {
+      if (!isRemotePath(sourcePath) && isRemotePath(destPath)) {
+        await copyLocalFileToRemote(sourcePath, destPath)
+        return { success: true, path: destPath }
+      }
+      if (isRemotePath(sourcePath) && isRemotePath(destPath)) {
+        await copyRemoteFileSameHost(sourcePath, destPath)
+        return { success: true, path: destPath }
+      }
+      if (isRemotePath(sourcePath) && !isRemotePath(destPath)) {
+        const data = await readRemoteFile(sourcePath)
+        await fs.mkdir(path.dirname(destPath), { recursive: true })
+        await fs.writeFile(destPath, data)
+        return { success: true, path: destPath }
+      }
+
       await fs.copyFile(sourcePath, destPath)
       return { success: true, path: destPath }
     } catch (error) {
@@ -235,47 +298,25 @@ export function setupFileExplorerHandlers(ipcMain: IpcMain, getMainWindow: () =>
   })
 
   /**
-   * Gets the diff hunks for a file compared to HEAD.
-   * Returns line ranges that have been added or modified.
+   * Gets the diff hunks for a local or remote SSH file compared to HEAD.
    */
   ipcMain.handle('explorer:getFileDiff', async (_, filePath: string) => {
     try {
+      if (isRemotePath(filePath)) {
+        const hunks = await getRemoteFileDiffHunks(filePath)
+        return { success: true, hunks }
+      }
+
       const dir = path.dirname(filePath)
       const git = simpleGit(dir)
 
-      // Check if in a git repo
       const isRepo = await git.checkIsRepo()
       if (!isRepo) {
         return { success: true, hunks: [] }
       }
 
-      // Get unified diff output
       const diff = await git.diff(['HEAD', '--unified=0', '--', filePath])
-
-      if (!diff) {
-        return { success: true, hunks: [] }
-      }
-
-      const hunks: DiffHunk[] = []
-
-      // Parse diff output for line ranges
-      // Format: @@ -oldStart,oldCount +newStart,newCount @@
-      const hunkRegex = /@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/g
-      let match
-
-      while ((match = hunkRegex.exec(diff)) !== null) {
-        const startLine = parseInt(match[1], 10)
-        const lineCount = match[2] ? parseInt(match[2], 10) : 1
-
-        if (lineCount > 0) {
-          hunks.push({
-            startLine,
-            endLine: startLine + lineCount - 1,
-            type: 'modified'
-          })
-        }
-      }
-
+      const hunks: DiffHunk[] = parseUnifiedDiffHunks(diff)
       return { success: true, hunks }
     } catch (error) {
       return { success: false, error: String(error), hunks: [] }

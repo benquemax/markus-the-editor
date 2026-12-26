@@ -591,7 +591,7 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
             return undefined as unknown as MermaidNodeView
           },
           image_block: (node, view, getPos) => {
-            return createImageBlockNodeView(node, view, getPos, filePath ?? null)
+            return createImageBlockNodeView(node, view, getPos, () => filePathRef.current ?? null)
           }
         }
       })
@@ -611,13 +611,6 @@ export const ProseMirrorEditor = forwardRef<ProseMirrorEditorHandle, ProseMirror
 
       // Focus editor
       view.focus()
-
-      // Emit initial stats
-      if (onChangeRef.current) {
-        const text = view.state.doc.textContent
-        const markdown = serializeWithComments(view, commentThreadsRef.current, frontmatterRef.current)
-        onChangeRef.current(markdown, countWords(text), text.length)
-      }
 
       // Watch for theme changes (dark class toggle on html element)
       // to re-render mermaid diagrams with correct colors

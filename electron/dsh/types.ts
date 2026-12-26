@@ -96,6 +96,8 @@ export interface DshStatus {
   agentVersion?: string
   sessionId?: string | null
   cwd?: string | null
+  /** Set when connected to a remote DSH instance over SSH (e.g. `lab@ferocitee`) */
+  remoteHost?: string | null
   error?: string | null
   configOptions: DshConfigOption[]
   /** Names of MCP servers mounted on the current active ACP session */

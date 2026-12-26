@@ -7,13 +7,15 @@
  */
 
 import { useState, useCallback, useEffect } from 'react'
-import { FolderPlus, Save, FolderOpen, Clock, Loader2, Folder } from 'lucide-react'
+import { FolderPlus, Save, FolderOpen, Clock, Loader2, Folder, Server } from 'lucide-react'
 import { FolderPanel } from './FolderPanel'
 import { EditsPanel } from './EditsPanel'
 import { SaveWorkspaceDialog } from './SaveWorkspaceDialog'
 import { LoadWorkspaceDialog } from './LoadWorkspaceDialog'
+import { RemoteFolderDialog } from './RemoteFolderDialog'
 import { cn } from '../../lib/utils'
 import { isElectronApp } from '../../lib/platform'
+import { getPathDisplayName, isRemotePath } from '../../lib/remotePath'
 
 interface WorkspaceListItem {
   name: string
@@ -25,7 +27,7 @@ interface WorkspaceListItem {
  * Extracts the display name from a folder path (last segment).
  */
 function folderDisplayName(folderPath: string): string {
-  return folderPath.split('/').filter(Boolean).pop() || folderPath
+  return getPathDisplayName(folderPath)
 }
 
 export interface FolderEntry {
@@ -38,15 +40,36 @@ interface WorkspaceProps {
   onFoldersChange: (folders: FolderEntry[]) => void
   onAddFolder: (folderPath: string) => void
   onOpenFile: (filePath: string) => void
+  onOpenFileDiff?: (filePath: string) => void
   onConflict: (content: string) => void
   activeFilePath?: string | null
   showEdits: boolean
   onToggleShowEdits: (value: boolean) => void
+  showRemoteDialogExternal?: boolean
+  onRemoteDialogExternalClose?: () => void
 }
 
-export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, onConflict, activeFilePath, showEdits, onToggleShowEdits }: WorkspaceProps) {
+export function Workspace({
+  folders,
+  onFoldersChange,
+  onAddFolder,
+  onOpenFile,
+  onOpenFileDiff,
+  onConflict,
+  activeFilePath,
+  showEdits,
+  onToggleShowEdits,
+  showRemoteDialogExternal = false,
+  onRemoteDialogExternalClose
+}: WorkspaceProps) {
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [showLoadDialog, setShowLoadDialog] = useState(false)
+  const [showRemoteDialog, setShowRemoteDialog] = useState(false)
+  const isRemoteDialogOpen = showRemoteDialog || showRemoteDialogExternal
+  const closeRemoteDialog = () => {
+    setShowRemoteDialog(false)
+    onRemoteDialogExternalClose?.()
+  }
   const [recentWorkspaces, setRecentWorkspaces] = useState<WorkspaceListItem[]>([])
   const [recentFolders, setRecentFolders] = useState<string[]>([])
   const [isLoadingRecent, setIsLoadingRecent] = useState(false)
@@ -128,6 +151,24 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
   }, [folders, onFoldersChange])
 
   /**
+   * Adds a verified Remote SSH folder to the workspace (and recent folders).
+   */
+  const handleRemoteConnected = useCallback(async (result: { path: string; isGitRepo: boolean; gitRoot?: string | null }) => {
+    const resolvedPath = result.gitRoot || result.path
+    const isGitRepo = Boolean(result.isGitRepo || result.gitRoot)
+    if (!folders.some(f => f.path === resolvedPath)) {
+      onFoldersChange([...folders, { path: resolvedPath, isGitRepo }])
+    }
+    try {
+      const recent = ((await window.electron.store.get('recentFolders')) as string[] | null) ?? []
+      const updated = [resolvedPath, ...recent.filter(f => f !== resolvedPath)].slice(0, 5)
+      await window.electron.store.set('recentFolders', updated)
+    } catch {
+      // Ignore storage error
+    }
+  }, [folders, onFoldersChange])
+
+  /**
    * Removes a folder from the workspace.
    */
   const handleRemoveFolder = useCallback((path: string) => {
@@ -200,6 +241,16 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
           >
             <FolderOpen className="w-3.5 h-3.5" />
           </button>
+          {isElectronApp() && (
+            <button
+              onClick={() => setShowRemoteDialog(true)}
+              className="p-1.5 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground transition-colors"
+              title="Add Remote Folder (SSH)"
+              aria-label="Add Remote Folder (SSH)"
+            >
+              <Server className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             onClick={handleAddFolder}
             className="p-1.5 hover:bg-accent rounded-md text-muted-foreground hover:text-foreground transition-colors"
@@ -216,6 +267,7 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
           <EditsPanel
             folders={folders}
             onOpenFile={onOpenFile}
+            onOpenFileDiff={onOpenFileDiff}
             activeFilePath={activeFilePath}
           />
         ) : folders.length === 0 ? (
@@ -233,6 +285,15 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
                 >
                   Add Folder
                 </button>
+                {isElectronApp() && (
+                  <button
+                    onClick={() => setShowRemoteDialog(true)}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-border bg-background text-foreground rounded-md hover:bg-accent transition-colors"
+                  >
+                    <Server className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />
+                    Add Remote (SSH)
+                  </button>
+                )}
                 {!isElectronApp() && (
                   <button
                     onClick={() => onAddFolder('/workspace')}
@@ -274,7 +335,11 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
                             'hover:bg-accent/50 transition-colors'
                           )}
                         >
-                          <Folder className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
+                          {isRemotePath(folderPath) ? (
+                            <Server className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400 flex-shrink-0" />
+                          ) : (
+                            <Folder className="w-3.5 h-3.5 text-muted-foreground flex-shrink-0" />
+                          )}
                           <div className="flex-1 min-w-0">
                             <div className="text-sm truncate">{folderDisplayName(folderPath)}</div>
                             <div className="text-xs text-muted-foreground truncate">{folderPath}</div>
@@ -354,14 +419,26 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
                 />
               ))}
             </div>
-            {/* Add folder button at bottom */}
-            <button
-              onClick={handleAddFolder}
-              className="flex items-center justify-center gap-1.5 m-1 p-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent rounded border border-dashed border-border"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              Add Folder
-            </button>
+            {/* Add folder / SSH buttons at bottom */}
+            <div className="flex gap-1 m-1">
+              <button
+                onClick={handleAddFolder}
+                className="flex-1 flex items-center justify-center gap-1.5 p-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent rounded border border-dashed border-border"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                Add Folder
+              </button>
+              {isElectronApp() && (
+                <button
+                  onClick={() => setShowRemoteDialog(true)}
+                  className="flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs text-muted-foreground hover:text-foreground hover:bg-accent rounded border border-dashed border-border"
+                  title="Add Remote Folder (SSH)"
+                >
+                  <Server className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />
+                  SSH
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -376,6 +453,11 @@ export function Workspace({ folders, onFoldersChange, onAddFolder, onOpenFile, o
         isOpen={showLoadDialog}
         onClose={() => setShowLoadDialog(false)}
         onLoad={handleLoadWorkspace}
+      />
+      <RemoteFolderDialog
+        isOpen={isRemoteDialogOpen}
+        onClose={closeRemoteDialog}
+        onConnected={handleRemoteConnected}
       />
     </div>
   )

@@ -18,22 +18,25 @@ interface GitBranches {
 interface GitPanelProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  repoPath?: string | null
 }
 
-export function GitPanel({ open, onOpenChange }: GitPanelProps) {
+export function GitPanel({ open, onOpenChange, repoPath }: GitPanelProps) {
   const [status, setStatus] = useState<GitStatus | null>(null)
   const [branches, setBranches] = useState<GitBranches | null>(null)
   const [commitMessage, setCommitMessage] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const targetRepo = repoPath || undefined
+
   const refresh = useCallback(async () => {
     try {
       setLoading(true)
       setError(null)
       const [statusResult, branchesResult] = await Promise.all([
-        window.electron.git.status(),
-        window.electron.git.branches()
+        window.electron.git.status(targetRepo),
+        window.electron.git.branches(targetRepo)
       ])
       // Handle null responses when no file is open
       if (!statusResult || !branchesResult) {
@@ -47,7 +50,7 @@ export function GitPanel({ open, onOpenChange }: GitPanelProps) {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [targetRepo])
 
   useEffect(() => {
     if (open) {
@@ -58,10 +61,11 @@ export function GitPanel({ open, onOpenChange }: GitPanelProps) {
   const handlePull = async () => {
     try {
       setLoading(true)
-      const result = await window.electron.git.pull()
+      const result = await window.electron.git.pull(targetRepo)
       if (!result.success) {
         setError(result.error || 'Pull failed')
       } else {
+        window.dispatchEvent(new Event('git:committed'))
         await refresh()
       }
     } catch (err) {
@@ -83,15 +87,16 @@ export function GitPanel({ open, onOpenChange }: GitPanelProps) {
           .filter(f => f.working_dir !== ' ')
           .map(f => f.path)
         if (filesToAdd.length > 0) {
-          await window.electron.git.add(filesToAdd)
+          await window.electron.git.add(filesToAdd, targetRepo)
         }
       }
 
-      const result = await window.electron.git.commit(commitMessage)
+      const result = await window.electron.git.commit(commitMessage, targetRepo)
       if (!result.success) {
         setError(result.error || 'Commit failed')
       } else {
         setCommitMessage('')
+        window.dispatchEvent(new Event('git:committed'))
         await refresh()
       }
     } catch (err) {
@@ -104,7 +109,7 @@ export function GitPanel({ open, onOpenChange }: GitPanelProps) {
   const handlePush = async () => {
     try {
       setLoading(true)
-      const result = await window.electron.git.push()
+      const result = await window.electron.git.push(targetRepo)
       if (!result.success) {
         setError(result.error || 'Push failed')
       } else {
@@ -120,10 +125,11 @@ export function GitPanel({ open, onOpenChange }: GitPanelProps) {
   const handleCheckout = async (branch: string) => {
     try {
       setLoading(true)
-      const result = await window.electron.git.checkout(branch)
+      const result = await window.electron.git.checkout(branch, targetRepo)
       if (!result.success) {
         setError(result.error || 'Checkout failed')
       } else {
+        window.dispatchEvent(new Event('git:committed'))
         await refresh()
       }
     } catch (err) {

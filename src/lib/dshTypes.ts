@@ -110,6 +110,7 @@ export interface DshStatus {
   agentVersion?: string
   sessionId?: string | null
   cwd?: string | null
+  remoteHost?: string | null
   error?: string | null
   configOptions: DshConfigOption[]
   activeMcpServers?: string[]

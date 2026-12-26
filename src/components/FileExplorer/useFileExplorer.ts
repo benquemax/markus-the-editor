@@ -14,6 +14,7 @@ import {
   applyGitStatusToTree,
   sortNodes
 } from '../../lib/fileTree'
+import { isPathInsideFolder, joinWorkspacePath } from '../../lib/remotePath'
 
 interface FileEntry {
   name: string
@@ -57,7 +58,7 @@ export function useFileExplorer({ rootPath, onOpenFile, activeFilePath }: UseFil
     const result = await window.electron.explorer.readDirectory(dirPath)
 
     if (!result.success || !result.entries) {
-      return []
+      throw new Error(result.error || `Failed to read directory: ${dirPath}`)
     }
 
     return result.entries.map((entry: FileEntry) => ({
@@ -115,11 +116,8 @@ export function useFileExplorer({ rootPath, onOpenFile, activeFilePath }: UseFil
       // Apply git status to nodes
       const treeWithStatus = applyGitStatusToTree(sortedEntries, gitStatusMapRef.current)
       setTree(treeWithStatus)
-
-      // Start watching the directory for changes
-      await window.electron.explorer.watchDirectory(rootPath)
     } catch (err) {
-      setError(String(err))
+      setError(err instanceof Error ? err.message : String(err))
     } finally {
       setIsLoading(false)
     }
@@ -191,16 +189,17 @@ export function useFileExplorer({ rootPath, onOpenFile, activeFilePath }: UseFil
    * re-loading directories that are already expanded.
    */
   const revealFile = useCallback(async (filePath: string) => {
-    if (!rootPath || !filePath.startsWith(rootPath + '/')) return
+    if (!rootPath || !isPathInsideFolder(filePath, rootPath) || filePath === rootPath) return
 
     // Build the chain of ancestor directory paths from root to the file's parent
-    const relativePath = filePath.slice(rootPath.length + 1)
-    const segments = relativePath.split('/')
+    const normalizedRoot = rootPath.endsWith('/') ? rootPath : `${rootPath}/`
+    const relativePath = filePath.slice(normalizedRoot.length)
+    const segments = relativePath.split('/').filter(Boolean)
     const ancestorPaths: string[] = []
     let current = rootPath
     // All segments except the last one (which is the file itself)
     for (let i = 0; i < segments.length - 1; i++) {
-      current = current + '/' + segments[i]
+      current = joinWorkspacePath(current, segments[i])
       ancestorPaths.push(current)
     }
 
@@ -272,30 +271,34 @@ export function useFileExplorer({ rootPath, onOpenFile, activeFilePath }: UseFil
     }
   }, [selectedPath, onOpenFile])
 
+  // Watch only this folder's rootPath on mount/change (never restarted on refresh)
+  useEffect(() => {
+    if (!rootPath) return
+    void window.electron.explorer.watchDirectory(rootPath)
+    return () => {
+      void window.electron.explorer.unwatchDirectory(rootPath)
+    }
+  }, [rootPath])
+
   // Load root when path changes
   useEffect(() => {
-    loadRoot()
-
-    // Cleanup watcher when component unmounts or path changes
-    return () => {
-      window.electron.explorer.unwatchDirectory()
-    }
+    void loadRoot()
   }, [loadRoot])
 
-  // Subscribe to directory change events
+  // Subscribe to directory change events scoped to THIS folder
   useEffect(() => {
-    const unsubscribe = window.electron.explorer.onDirectoryChanged(() => {
-      // Debounced refresh is already handled in the watcher
-      refresh()
+    const unsubscribe = window.electron.explorer.onDirectoryChanged((data?: { dirPath?: string }) => {
+      if (data?.dirPath && rootPath && data.dirPath !== rootPath) return
+      void refresh()
     })
 
     return unsubscribe
-  }, [refresh])
+  }, [refresh, rootPath])
 
   // Reveal the active file in the tree when it changes.
   // Only triggers for files within this folder panel's root path.
   useEffect(() => {
-    if (activeFilePath && rootPath && activeFilePath.startsWith(rootPath + '/')) {
+    if (activeFilePath && rootPath && isPathInsideFolder(activeFilePath, rootPath) && activeFilePath !== rootPath) {
       revealFile(activeFilePath)
     }
   }, [activeFilePath, rootPath, revealFile, refreshGeneration])

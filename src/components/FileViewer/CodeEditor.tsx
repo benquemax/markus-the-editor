@@ -9,6 +9,7 @@ import { useEffect, useRef, useCallback, useImperativeHandle, forwardRef } from 
 import Editor, { OnMount } from '@monaco-editor/react'
 import type { editor } from 'monaco-editor'
 import { useDarkMode } from '../../lib/useDarkMode'
+import { getLanguageFromPath } from '../../lib/monacoLanguage'
 
 export interface CodeEditorHandle {
   getContent: () => string
@@ -21,98 +22,6 @@ interface CodeEditorProps {
   onSave?: () => void
 }
 
-/**
- * Maps file extensions to Monaco language identifiers.
- */
-function getLanguageFromPath(filePath: string | null): string {
-  if (!filePath) return 'plaintext'
-
-  const ext = filePath.split('.').pop()?.toLowerCase() || ''
-
-  const languageMap: Record<string, string> = {
-    // Web
-    js: 'javascript',
-    jsx: 'javascript',
-    ts: 'typescript',
-    tsx: 'typescript',
-    css: 'css',
-    scss: 'scss',
-    less: 'less',
-    html: 'html',
-    htm: 'html',
-
-    // Data formats
-    json: 'json',
-    xml: 'xml',
-    yaml: 'yaml',
-    yml: 'yaml',
-    toml: 'ini',
-
-    // Config files
-    ini: 'ini',
-    conf: 'ini',
-    cfg: 'ini',
-    env: 'ini',
-
-    // Programming languages
-    py: 'python',
-    rb: 'ruby',
-    rs: 'rust',
-    go: 'go',
-    java: 'java',
-    kt: 'kotlin',
-    kts: 'kotlin',
-    scala: 'scala',
-    c: 'c',
-    h: 'c',
-    cpp: 'cpp',
-    cc: 'cpp',
-    cxx: 'cpp',
-    hpp: 'cpp',
-    cs: 'csharp',
-    swift: 'swift',
-    m: 'objective-c',
-    mm: 'objective-c',
-    php: 'php',
-    pl: 'perl',
-    lua: 'lua',
-    r: 'r',
-    sql: 'sql',
-
-    // Shell
-    sh: 'shell',
-    bash: 'shell',
-    zsh: 'shell',
-    fish: 'shell',
-    ps1: 'powershell',
-
-    // Markup
-    md: 'markdown',
-    markdown: 'markdown',
-    tex: 'latex',
-    rst: 'restructuredtext',
-
-    // Other
-    dockerfile: 'dockerfile',
-    makefile: 'makefile',
-    cmake: 'cmake',
-    diff: 'diff',
-    patch: 'diff',
-    log: 'plaintext',
-    txt: 'plaintext'
-  }
-
-  // Handle special filenames
-  const filename = filePath.split('/').pop()?.toLowerCase() || ''
-  if (filename === 'dockerfile') return 'dockerfile'
-  if (filename === 'makefile' || filename === 'gnumakefile') return 'makefile'
-  if (filename === 'cmakelists.txt') return 'cmake'
-  if (filename.startsWith('.env')) return 'ini'
-  if (filename === '.gitignore' || filename === '.dockerignore') return 'ini'
-
-  return languageMap[ext] || 'plaintext'
-}
-
 export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
   function CodeEditor({ content, filePath, onChange, onSave }, ref) {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null)
@@ -120,7 +29,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
   // Expose getContent method to parent
   useImperativeHandle(ref, () => ({
     getContent: () => {
-      return editorRef.current?.getValue() || content
+      return editorRef.current ? editorRef.current.getValue() : content
     }
   }), [content])
 

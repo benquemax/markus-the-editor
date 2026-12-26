@@ -33,6 +33,12 @@ import { useLayoutMode } from './lib/useLayoutMode'
 import { useCommentAuthor } from './lib/useCommentAuthor'
 import { isElectronApp } from './lib/platform'
 import { setWebActiveFilePath } from './lib/webBridge'
+import {
+  findEnclosingFolder,
+  getParentWorkspacePath,
+  isPathInsideFolder,
+  isRemotePath
+} from './lib/remotePath'
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -82,6 +88,9 @@ function App() {
   const [canvasPanelPercent, setCanvasPanelPercent] = useState(45)
   const [showSettings, setShowSettings] = useState(false)
   const [showUrlImport, setShowUrlImport] = useState(false)
+  const [showRemoteDialog, setShowRemoteDialog] = useState(false)
+  // Set of tab IDs currently displaying the editable Monaco HEAD ↔ Working Copy Diff view
+  const [diffTabIds, setDiffTabIds] = useState<Record<string, boolean>>({})
   const [showTerminal, setShowTerminal] = useState(false)
   const [terminalHeight, setTerminalHeight] = useState(() => Math.floor(window.innerHeight * 0.5))
   const [terminalOpacity, setTerminalOpacity] = useState(75)
@@ -164,6 +173,12 @@ function App() {
 
     if (newFilePath && tabId !== newFilePath) {
       setActiveTabId(newFilePath)
+      setDiffTabIds(prev => {
+        if (!(tabId in prev)) return prev
+        const next = { ...prev, [newFilePath]: prev[tabId] }
+        delete next[tabId]
+        return next
+      })
     }
   }, [])
 
@@ -249,7 +264,13 @@ function App() {
       }
     }
 
-    // Stop watching the closed file and clear any pending disk conflict banner
+    // Stop watching the closed file and clear any pending disk conflict / diff state
+    setDiffTabIds(prev => {
+      if (!(tabId in prev)) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
     if (tabToClose.filePath) {
       void window.electron.file.unwatch(tabToClose.filePath)
       setExternalConflicts(prev => {
@@ -297,6 +318,45 @@ function App() {
 
   const activeFileType = activeTab?.fileType
   const activeContent = activeTab?.content ?? ''
+  const isTextTab = activeFileType !== undefined && activeFileType !== 'image' && activeFileType !== 'video'
+  const isDiffMode = Boolean(activeTabId && diffTabIds[activeTabId] && isTextTab)
+
+  const toggleActiveTabDiff = useCallback(() => {
+    const id = activeTabIdRef.current
+    if (!id) return
+    const tab = tabsRef.current.find(t => t.id === id)
+    if (!tab || tab.fileType === 'image' || tab.fileType === 'video') return
+    setDiffTabIds(prev => ({ ...prev, [id]: !prev[id] }))
+  }, [])
+
+  const closeActiveTabDiff = useCallback(() => {
+    const id = activeTabIdRef.current
+    if (!id) return
+    setDiffTabIds(prev => {
+      if (!prev[id]) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }, [])
+
+  const handleOpenFileInDiff = useCallback(async (targetFilePath: string) => {
+    const existingTab = tabsRef.current.find(t => t.filePath === targetFilePath)
+    if (existingTab) {
+      setActiveTabId(existingTab.id)
+      setDiffTabIds(prev => ({ ...prev, [existingTab.id]: true }))
+      return
+    }
+    setDiffTabIds(prev => ({ ...prev, [targetFilePath]: true }))
+    const result = await window.electron.file.openPath(targetFilePath)
+    if (!result.success) {
+      setDiffTabIds(prev => {
+        const next = { ...prev }
+        delete next[targetFilePath]
+        return next
+      })
+    }
+  }, [])
 
   // Keep word & char counts accurate immediately when opening or switching markdown tabs
   useEffect(() => {
@@ -311,9 +371,11 @@ function App() {
     setCharCount(stripped.length)
   }, [activeTabId, activeFileType, activeContent])
 
-  // Keep web bridge's active path synchronized with the focused tab
+  // Keep Electron main process and web bridge active file path synchronized with the focused tab
   useEffect(() => {
-    if (!isElectron) {
+    if (isElectron) {
+      void window.electron.file.setCurrentPath(filePath)
+    } else {
       setWebActiveFilePath(filePath)
     }
   }, [filePath, isElectron])
@@ -484,6 +546,29 @@ function App() {
       window.electron.store.set('recentFolders', updated)
     }
 
+    if (isRemotePath(folderPath)) {
+      const conn = await window.electron.ssh.connectFolder({ spec: folderPath })
+      if (!conn.success || !conn.path) {
+        await window.electron.dialog.showMessage({
+          type: 'error',
+          title: 'Remote SSH Connection Failed',
+          message: conn.error || `Could not reconnect to ${folderPath}`,
+          buttons: ['OK']
+        })
+        return
+      }
+      const resolvedRemote = conn.gitRoot || conn.path
+      const remoteIsGit = Boolean(conn.isGitRepo || conn.gitRoot)
+      dismissedFoldersRef.current.delete(resolvedRemote)
+      setFolders(prev =>
+        prev.some(f => f.path === resolvedRemote)
+          ? prev
+          : [...prev, { path: resolvedRemote, isGitRepo: remoteIsGit }]
+      )
+      trackRecentFolder(resolvedRemote)
+      return
+    }
+
     const repoAtPath = await window.electron.git.isRepoAtPath(folderPath)
     if (repoAtPath) {
       setFolders(prev => prev.some(f => f.path === folderPath) ? prev : [...prev, { path: folderPath, isGitRepo: true }])
@@ -529,7 +614,7 @@ function App() {
     let cancelled = false
 
     if (filePath) {
-      window.electron.git.isRepo().then((repo: boolean) => {
+      window.electron.git.isRepo(filePath).then((repo: boolean) => {
         if (!cancelled) setIsGitRepo(repo)
       })
 
@@ -537,7 +622,7 @@ function App() {
       if (!isElectron && filePath.startsWith('/picked/')) return
 
       const isDismissed = (dir: string) =>
-        Array.from(dismissedFoldersRef.current).some(d => dir === d || dir.startsWith(d + '/'))
+        Array.from(dismissedFoldersRef.current).some(d => isPathInsideFolder(dir, d))
 
       window.electron.explorer.getGitRoot(filePath).then((result: { success: boolean; gitRoot?: string | null }) => {
         if (cancelled) return
@@ -546,10 +631,10 @@ function App() {
           if (isDismissed(root)) return
           setFolders(prev => prev.some(f => f.path === root) ? prev : [...prev, { path: root, isGitRepo: true }])
         } else {
-          const parentDir = filePath.substring(0, filePath.lastIndexOf('/'))
+          const parentDir = getParentWorkspacePath(filePath)
           if (!parentDir || isDismissed(parentDir)) return
           setFolders(prev => {
-            const alreadyCovered = prev.some(f => parentDir.startsWith(f.path + '/') || parentDir === f.path)
+            const alreadyCovered = prev.some(f => isPathInsideFolder(parentDir, f.path))
             return alreadyCovered ? prev : [...prev, { path: parentDir, isGitRepo: false }]
           })
         }
@@ -568,8 +653,8 @@ function App() {
     if (!isGitRepo || !filePath) return
 
     try {
-      await window.electron.git.fetch()
-      const status = await window.electron.git.status()
+      await window.electron.git.fetch(filePath)
+      const status = await window.electron.git.status(filePath)
       if (status) {
         setBehindCount(status.behind)
       }
@@ -590,7 +675,7 @@ function App() {
     setIsPulling(true)
 
     try {
-      const result = await window.electron.git.pullWithConflictDetection()
+      const result = await window.electron.git.pullWithConflictDetection(filePath ?? undefined)
 
       if (!result.success) {
         await window.electron.dialog.showMessage({
@@ -634,7 +719,7 @@ function App() {
 
   const handleConflictResolved = useCallback(async (resolvedContent: string) => {
     try {
-      const result = await window.electron.git.writeResolution(resolvedContent)
+      const result = await window.electron.git.writeResolution(resolvedContent, filePath ?? undefined)
 
       if (result.success && activeTabId) {
         updateTabContent(activeTabId, resolvedContent, false)
@@ -669,7 +754,7 @@ function App() {
         buttons: ['OK']
       })
     }
-  }, [activeTabId, updateTabContent, markTabSaved])
+  }, [filePath, activeTabId, updateTabContent, markTabSaved])
 
   const handleConflictCancel = useCallback(async () => {
     const result = await window.electron.dialog.showMessage({
@@ -681,9 +766,9 @@ function App() {
 
     if (result.response === 0) {
       try {
-        await window.electron.git.abortMerge()
-        const fileResult = await window.electron.git.readCurrentFile()
-        if (fileResult.success && fileResult.content && activeTabId) {
+        await window.electron.git.abortMerge(filePath ?? undefined)
+        const fileResult = await window.electron.git.readCurrentFile(filePath ?? undefined)
+        if (fileResult.success && fileResult.content !== undefined && activeTabId) {
           updateTabContent(activeTabId, fileResult.content, false)
           editorRef.current?.setContent(fileResult.content)
         }
@@ -698,7 +783,7 @@ function App() {
         })
       }
     }
-  }, [checkForUpdates, activeTabId, updateTabContent])
+  }, [filePath, checkForUpdates, activeTabId, updateTabContent])
 
   // Handle file operations from main process / web bridge
   useEffect(() => {
@@ -715,18 +800,20 @@ function App() {
     })
 
     const unsubRequestContent = window.electron.file.onRequestContent(async () => {
-      const currentTab = tabsRef.current.find(t => t.id === activeTabIdRef.current)
-      if (currentTab?.binaryData !== undefined && isBinaryFile(currentTab.fileType) && currentTab.filePath) {
+      const currentTabId = activeTabIdRef.current
+      const currentTab = tabsRef.current.find(t => t.id === currentTabId)
+      if (!currentTab) return
+      if (currentTab.binaryData !== undefined && isBinaryFile(currentTab.fileType) && currentTab.filePath) {
         const result = await window.electron.file.saveBinary(currentTab.binaryData, currentTab.filePath)
         if (result.success) {
           markTabSaved(currentTab.id, undefined, undefined, currentTab.binaryData)
         }
         return
       }
-      const currentContent = editorRef.current?.getContent() || content
-      const result = await window.electron.file.save(currentContent, filePath ?? undefined)
-      if (result.success && activeTabId) {
-        markTabSaved(activeTabId, currentContent)
+      const currentContent = editorRef.current?.getContent() ?? currentTab.content
+      const result = await window.electron.file.save(currentContent, currentTab.filePath ?? undefined)
+      if (result.success) {
+        markTabSaved(currentTab.id, currentContent, result.filePath && !currentTab.filePath ? result.filePath : undefined)
       }
     })
 
@@ -806,7 +893,7 @@ function App() {
       unsubRequestContent()
       unsubExternalChange()
     }
-  }, [content, filePath, activeTabId, createNewTab, openFileInTab, openBinaryFileInTab, markTabSaved, flashLiveSyncNotice])
+  }, [createNewTab, openFileInTab, openBinaryFileInTab, markTabSaved, flashLiveSyncNotice])
 
   const handleImport = useCallback(async () => {
     await window.electron.converter.importWithDialog()
@@ -845,7 +932,7 @@ function App() {
   }, [importUrlToTab])
 
   const handleExport = useCallback(async (format: 'docx' | 'odt' | 'html') => {
-    const currentContent = editorRef.current?.getContent() || content
+    const currentContent = editorRef.current?.getContent() ?? content
     await window.electron.converter.exportFile(currentContent, format)
   }, [content])
 
@@ -903,7 +990,7 @@ function App() {
   }, [addFolderToWorkspace, handleImport, handleImportUrl, handleExport])
 
   const handleSaveAs = useCallback(async () => {
-    const currentContent = editorRef.current?.getContent() || content
+    const currentContent = editorRef.current?.getContent() ?? content
     const result = await window.electron.file.saveAs(currentContent)
     if (result.success && result.filePath && activeTabId) {
       markTabSaved(activeTabId, currentContent, result.filePath)
@@ -927,7 +1014,7 @@ function App() {
       return
     }
 
-    const currentContent = editorRef.current?.getContent() || content
+    const currentContent = editorRef.current?.getContent() ?? content
     if (filePath) {
       const result = await window.electron.file.save(currentContent, filePath)
       if (result.success && activeTabId) {
@@ -1044,6 +1131,11 @@ function App() {
         e.preventDefault()
         handleOpenFolder()
       }
+      // Ctrl+Alt+D - Toggle editable Diff view (HEAD vs Working Copy)
+      if (e.altKey && (e.key === 'D' || e.key === 'd')) {
+        e.preventDefault()
+        toggleActiveTabDiff()
+      }
       // Ctrl+Shift+D - Toggle Show Edits
       if (e.shiftKey && (e.key === 'D' || e.key === 'd')) {
         e.preventDefault()
@@ -1058,9 +1150,23 @@ function App() {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [handleSave, handleSaveAs, createNewTab, closeTab, activeTabId, handleOpenFolder, isElectron])
+  }, [handleSave, handleSaveAs, createNewTab, closeTab, activeTabId, handleOpenFolder, toggleActiveTabDiff, isElectron])
 
   const handleOpenFileFromExplorer = useCallback(async (openFilePath: string) => {
+    const existingTab = tabsRef.current.find(t => t.filePath === openFilePath)
+    if (existingTab) {
+      setActiveTabId(existingTab.id)
+      setDiffTabIds(prev => {
+        if (!prev[existingTab.id]) return prev
+        const next = { ...prev }
+        delete next[existingTab.id]
+        return next
+      })
+      if (existingTab.fileType === 'markdown') {
+        editorRef.current?.setContent(existingTab.content)
+      }
+      return
+    }
     await window.electron.file.openPath(openFilePath)
   }, [])
 
@@ -1194,11 +1300,17 @@ function App() {
     { id: 'closeTab', label: 'Close Tab', shortcut: 'Ctrl+W', action: () => activeTabId && closeTab(activeTabId) },
     { id: 'open', label: 'Open File', shortcut: 'Ctrl+O', action: () => window.electron.file.open() },
     { id: 'openFolder', label: 'Open Folder', shortcut: 'Ctrl+Shift+A', action: handleOpenFolder },
+    ...(isElectron ? [
+      { id: 'openRemoteFolder', label: 'Open Remote Folder (SSH)...', action: () => { setShowWorkspace(true); setShowRemoteDialog(true) } }
+    ] : []),
     { id: 'save', label: 'Save', shortcut: 'Ctrl+S', action: handleSave },
     { id: 'saveAs', label: 'Save As...', shortcut: 'Ctrl+Shift+S', action: handleSaveAs },
     { id: 'workspace', label: 'Toggle Workspace', shortcut: 'Ctrl+B', action: () => setShowWorkspace(v => !v) },
     { id: 'collaborator', label: 'Toggle Markus Collaborator', shortcut: 'Ctrl+Shift+C', action: () => setShowCollaborator(v => !v) },
     { id: 'split', label: 'Toggle Source View', shortcut: 'Ctrl+\\', action: () => editorRef.current?.toggleSource() },
+    ...(isTextTab ? [
+      { id: 'toggleDiff', label: 'Toggle Diff View (HEAD vs Working Copy)', shortcut: 'Ctrl+Alt+D', action: toggleActiveTabDiff }
+    ] : []),
     { id: 'theme-light', label: 'Light Theme', action: () => setTheme('light') },
     { id: 'theme-dark', label: 'Dark Theme', action: () => setTheme('dark') },
     { id: 'theme-system', label: 'System Theme', action: () => setTheme('system') },
@@ -1251,6 +1363,10 @@ function App() {
         onSaveAs={handleSaveAs}
         onOpenFile={() => window.electron.file.open()}
         onOpenFolder={handleOpenFolder}
+        onOpenRemoteFolder={isElectron ? () => { setShowWorkspace(true); setShowRemoteDialog(true) } : undefined}
+        canToggleDiff={isTextTab && (isGitRepo || !isElectron)}
+        showDiff={isDiffMode}
+        onToggleDiff={toggleActiveTabDiff}
         onOpenCommandPalette={() => setShowCommandPalette(true)}
         onOpenSettings={() => setShowSettings(true)}
         showTerminal={showTerminal}
@@ -1299,7 +1415,7 @@ function App() {
           onHeightChange={setTerminalHeight}
           opacity={terminalOpacity}
           onToggle={() => setShowTerminal(v => !v)}
-          cwd={folders[0]?.path}
+          cwd={findEnclosingFolder(filePath, workspaceFolderPaths) || folders[0]?.path}
         />
       )}
 
@@ -1319,6 +1435,7 @@ function App() {
                 onFoldersChange={handleFoldersChange}
                 onAddFolder={addFolderToWorkspace}
                 onOpenFile={handleOpenFileFromExplorer}
+                onOpenFileDiff={handleOpenFileInDiff}
                 activeFilePath={filePath}
                 onConflict={(conflictContent) => {
                   const conflict = parseConflicts(conflictContent, filePath || '')
@@ -1328,6 +1445,8 @@ function App() {
                 }}
                 showEdits={showEdits}
                 onToggleShowEdits={setShowEdits}
+                showRemoteDialogExternal={showRemoteDialog}
+                onRemoteDialogExternalClose={() => setShowRemoteDialog(false)}
               />
             </div>
             {/* Resize handle */}
@@ -1375,6 +1494,8 @@ function App() {
                 onSave={handleSave}
                 commentAuthor={commentAuthor}
                 showEdits={showEdits}
+                diffMode={isDiffMode}
+                onCloseDiffMode={closeActiveTabDiff}
                 canvasPanelPercent={canvasPanelPercent}
                 onCanvasPanelPercentChange={setCanvasPanelPercent}
               />
@@ -1456,6 +1577,7 @@ function App() {
         <GitPanel
           open={showGitPanel}
           onOpenChange={setShowGitPanel}
+          repoPath={filePath}
         />
       )}
 

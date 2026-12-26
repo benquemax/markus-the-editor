@@ -6,8 +6,9 @@
  * reading time estimate, word/character counts, and file format label.
  */
 
-import { GitBranch, FileText, Globe, RefreshCw } from 'lucide-react'
+import { GitBranch, FileText, Globe, RefreshCw, Server } from 'lucide-react'
 import type { FileType } from '../lib/fileTypes'
+import { parseRemoteUri } from '../lib/remotePath'
 
 interface StatusBarProps {
   wordCount: number
@@ -44,6 +45,7 @@ export function StatusBar({
   onGitClick
 }: StatusBarProps) {
   const readingMinutes = wordCount > 0 ? Math.max(1, Math.ceil(wordCount / 220)) : 0
+  const remoteInfo = parseRemoteUri(filePath)
 
   return (
     <footer className="h-7 bg-muted/40 border-t border-border/80 flex items-center justify-between px-3 text-[11px] text-muted-foreground select-none flex-shrink-0">
@@ -57,10 +59,19 @@ export function StatusBar({
             Web
           </span>
         )}
+        {remoteInfo && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-blue-500/12 text-blue-600 dark:text-blue-300 font-mono font-medium flex-shrink-0"
+            title={`Remote SSH workspace: ${remoteInfo.hostLabel}`}
+          >
+            <Server className="w-3 h-3" />
+            {remoteInfo.hostLabel}
+          </span>
+        )}
         <div className="flex items-center gap-1.5 min-w-0">
           <FileText className="w-3 h-3 flex-shrink-0 opacity-75" />
           <span className="truncate max-w-[320px]" title={filePath || 'Untitled'}>
-            {filePath || 'Untitled'}
+            {remoteInfo ? remoteInfo.remotePath : (filePath || 'Untitled')}
           </span>
           {isDirty && (
             <span className="inline-flex items-center px-1.5 py-0.2 rounded-full bg-primary/12 text-primary font-medium text-[10px]">
